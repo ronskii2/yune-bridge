@@ -115,6 +115,8 @@ class AcpSession(Session):
         if self.client and self.sid:
             return
         await self._shutdown()
+        from . import sessions as _s, yune_plugin                 # скиллы Yune в папке агента — свежие к старту
+        await asyncio.to_thread(yune_plugin.sync_global, _s.YUNE_MCP)
         self.proc = acp.AcpProc(agents.acp_argv(self.agent), self.row["cwd"], agents.acp_env(self.agent), self._notify,
                                 self._request)
         await self.proc.start()

@@ -155,6 +155,8 @@ class CodexSession(Session):
         extra_env: dict[str, str] = {}
         if sessions.YUNE_MCP:
             extra_env["YUNE_MCP_TOKEN"] = sessions.YUNE_MCP["token"]
+            from . import yune_plugin               # скиллы Yune в ~/.codex/skills (не чаще раза в 10 минут)
+            await asyncio.to_thread(yune_plugin.sync_global, sessions.YUNE_MCP)
         if sessions.LOCAL_BRIDGE:
             extra_env.update(sessions.lozhka_mcp_env(self.id))
         self.proc = await asyncio.create_subprocess_exec(

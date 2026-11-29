@@ -262,6 +262,8 @@ class Tunnel:
                                                     "version": 1, "build": update.BUILD,
                                                     "caps": [] if update.managed() else update.CAPS})
                                 log.info("connected to %s", self.cfg["site"])
+                                from . import sessions as _s, yune_plugin   # скиллы Yune — всем агентам машины
+                                asyncio.create_task(asyncio.to_thread(yune_plugin.sync_global, _s.YUNE_MCP))
                                 events = asyncio.create_task(self.forward_events(ws))
                                 try:
                                     async for msg in ws:

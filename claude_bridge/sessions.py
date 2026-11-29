@@ -86,7 +86,7 @@ try:                                 # мост на ПК может стоят�
 except ImportError:  # pragma: no cover
     RateLimitEvent = None
 
-from . import agents, extension, outside, projects
+from . import agents, extension, outside, projects, yune_plugin
 from . import rules as agent_rules
 
 warnings.filterwarnings("ignore", message="can_use_tool will not be invoked")
@@ -107,6 +107,7 @@ DELTA_EVERY_SEC = 0.12
 DELTA_FULL_SEC = 3
 TRIM = 4000
 TRIM_RESULT = 6000
+PLUGINS_DIR = os.path.join(DATA, "plugins")       # плагин «yune» сессии: скиллы Yune из каталога сайта (yune_plugin)
 FILES_DIR = os.path.join(DATA, "files")           # файлы сессии: присланные владельцем и показанные Claude
 MAX_FILE = 50 * 1024 * 1024
 
@@ -720,12 +721,16 @@ class Session:
             # Claude в Chrome (переключатель машины в окне лимитов, владелец 20.11.2026): без флага сессия Chrome не видит,
             # даже когда расширение стоит; действует с нового процесса
             extra_args={"chrome": None} if self.bridge.chrome else {},
+            # скиллы Yune — плагином «yune» (yune:<имя>): имя и описание, текст — инструментом skill (yune_plugin)
+            plugins=[{"type": "local", "path": self.plugin_dir}] if getattr(self, "plugin_dir", None) else [],
             resume=r["claude_id"] or None, stderr=lambda line: log.debug("[%s] %s", self.id, line))
 
     async def _ensure(self) -> None:
         async with self.lock:
             if self.client:
                 return
+            if YUNE_MCP:                    # каталог сайта на момент старта процесса; нет ответа — без плагина
+                self.plugin_dir = await asyncio.to_thread(yune_plugin.build, YUNE_MCP, self.id, PLUGINS_DIR)
             client = ClaudeSDKClient(self._options())
             await client.connect()
             agents.remember_claude(((await client.get_server_info()) or {}).get("models") or [])

@@ -158,7 +158,7 @@ class PiSession(Session):
 
     async def _submit(self, text: str, images: list[str]) -> None:
         if not self.row["claude_id"]:
-            text = codex_session.PREAMBLE + text
+            text = codex_session.PREAMBLE.replace("{keys}", sessions.KEYS.strip()) + text
         self._set_status("running")
         asyncio.create_task(self._send(text))
 

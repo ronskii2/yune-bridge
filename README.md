@@ -37,7 +37,9 @@ Not sent:
 
 - your source code as a whole — only what appears in the session feed (the agent's tool output, which you see too);
 - your API keys, tokens or agent credentials (`~/.claude`, `~/.codex`, `~/.gemini` stay on the machine; login links and codes are
-  only relayed to your browser while you log in);
+  only relayed to your browser while you log in). One exception you trigger yourself: when an agent asks for a key (`request_secret`), the value you type into
+  the closed field goes from your browser through Yune to this bridge, which writes it into the env file shown on the
+  card (`envfile.py`); it is not stored by Yune and never shown to the agent;
 - anything from folders outside the configured project roots, unless an agent in a session reads it.
 
 Each session has an access mode, switchable at any time from the icon under the message field:

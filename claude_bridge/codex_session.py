@@ -36,11 +36,16 @@ from .sessions import BridgeError, Session, _trim, TRIM_RESULT, resets_from_text
 log = logging.getLogger("claude_bridge")
 
 PREAMBLE = """[The session runs from the owner's website: they see your replies and steps in the feed and often speak
-by voice — the text is transcribed automatically and may contain recognition errors; understand by meaning. Never ask
-for keys or passwords as plain text — tell the owner which env file and variable name to put them in. Files the owner
-sent are at the paths given in the message.]
+by voice — the text is transcribed automatically and may contain recognition errors; understand by meaning. {keys}
+Files the owner sent are at the paths given in the message.]
 
 """
+
+
+def preamble() -> str:
+    return PREAMBLE.replace("{keys}", sessions.keys_note().strip())
+
+
 STOP_GRACE = 5
 STOPPED = "Stopped"
 STOP_NOTE = {"kind": "note", "code": "stopped", "text": STOPPED}   # заметка «остановлено» — сайт переводит по code
@@ -101,7 +106,7 @@ class CodexSession(Session):
         if not self.row["claude_id"]:
             extra = (sessions.SEND_FILE_NOTE + "\n" if sessions.LOCAL_BRIDGE else "") + (
                 sessions.YUNE_NOTE + "\n" if sessions.YUNE_MCP else "")
-            text = PREAMBLE + extra + text
+            text = preamble() + extra + text
         self.queue.append((text, images))
         self._set_status("running")
         if not self.proc:
@@ -140,7 +145,9 @@ class CodexSession(Session):
                      "-c", f"mcp_servers.lozhka.env_vars={json.dumps(env_keys)}"]
         if sessions.YUNE_MCP:          # MCP Yune по адресу сайта: ключ машины — из окружения, не в командной строке
             argv += ["-c", f'mcp_servers.yune.url="{sessions.YUNE_MCP["url"]}"',
-                     "-c", 'mcp_servers.yune.bearer_token_env_var="YUNE_MCP_TOKEN"']
+                     "-c", 'mcp_servers.yune.bearer_token_env_var="YUNE_MCP_TOKEN"',
+                     # id сессии — как у Claude Code и ACP: розетка «Проекты», файлы с машины, ключи (request_secret)
+                     "-c", f'mcp_servers.yune.http_headers={{"X-Yune-Session"="{self.id}"}}']
         if r["claude_id"]:
             argv.append(r["claude_id"])
         else:
@@ -305,6 +312,9 @@ class CodexSession(Session):
     async def stop(self) -> None:
         self.stopped = True
         self.cancel_resume()
+        for _rid, (_kind, fut) in list(self.pending.items()):
+            if not fut.done():
+                fut.set_result(None)
         await self._kill()
 
     async def _kill(self) -> None:

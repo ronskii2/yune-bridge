@@ -34,6 +34,7 @@ WebSocket моста; на машине, где работает сам сайт
   GET  /sessions/{id}/files/{fid}    файл сессии (присланный владельцем или показанный Claude)
   POST /sessions/{id}/answer         {rid, answers: {вопрос: ответ}}
   POST /sessions/{id}/secret         {rid, value} | {rid, cancel: true}
+  POST /sessions/{id}/asksecret      {name, purpose, path, wait} → {state: waiting | saved | declined | failed, …}
   POST /sessions/{id}/permit         {rid, decision: allow | deny | all, text?}   ответ на просьбу разрешения (режим ask)
   POST /sessions/{id}/stop | compact | delete
   POST /sessions/{id}/snooze         {on: bool}   «Отложить» на сайте — автосжатие такую не трогает
@@ -472,6 +473,13 @@ def make_app(bridge: Bridge) -> web.Application:
                 if value is not None and not value.strip():
                     return _error("empty key")
                 session.resolve(str(body.get("rid")), "secret", value)
+            elif name == "asksecret":          # агент просит ключ через MCP Yune (request_secret) — карточка в ленте
+                try:
+                    wait = min(max(float(body.get("wait") or 45), 1), 240)
+                except (TypeError, ValueError):
+                    wait = 45
+                return _json({"ok": True, **await session.ask_secret(
+                    str(body.get("name") or ""), str(body.get("purpose") or "")[:600], str(body.get("path") or "")[:1000], wait)})
             elif name == "permit":
                 decision = body.get("decision")
                 if decision not in ("allow", "deny", "all"):

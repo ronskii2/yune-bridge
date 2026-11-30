@@ -86,7 +86,7 @@ try:                                 # мост на ПК может стоят�
 except ImportError:  # pragma: no cover
     RateLimitEvent = None
 
-from . import agents, extension, outside, projects, yune_plugin
+from . import agents, envfile, extension, outside, projects, yune_plugin
 from . import rules as agent_rules
 
 warnings.filterwarnings("ignore", message="can_use_tool will not be invoked")
@@ -128,6 +128,7 @@ READ_TOOLS = frozenset({
     "BashOutput", "TaskOutput", "KillShell", "KillBash", "ListMcpResourcesTool", "ReadMcpResourceTool", "Skill",
     "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
     "mcp__lozhka__send_file",                                   # показать файл; тулы расширения — extension READ_TOOLS
+    "mcp__yune__request_secret",      # ключ — своя карточка с вводом на сайте
     "mcp__yune__agent_propose",       # предложить агента: только предложение, включает пользователь (и в «Только чтение»)
 })
 # Инструменты MCP по глаголу в имени: get_issue, list_pages, image_list, job_status, fetch_url — чтение
@@ -144,6 +145,8 @@ def reads(name: str) -> bool:
         return bool(words) and (words[0] in READ_VERBS or words[-1] in READ_VERBS)
     return False
 
+
+SECRET_WAKE_SEC = 900       # сколько ждать конца хода, чтобы сказать агенту о сохранённом ключе (_secret_wake)
 
 ACCESS_NOTE = {  # i18n: model
     "full": "[Session access mode: full — edits and commands run without confirmation.]",
@@ -213,9 +216,19 @@ KEYS = ("Never ask for keys, tokens or passwords as plain text: tell the owner w
         "put them in.\n")
 
 
+# …и с MCP Yune: закрытое поле в ленте, значение мост пишет в env-файл этой машины (envfile.py)
+KEYS_YUNE = ("Never ask for keys, tokens or passwords as plain text: call request_secret (MCP server yune) — the owner "
+             "types the value into a closed field on the site, it goes straight into an env file on this machine, and "
+             "you get only the path and the variable name.\n")
+
+
+def keys_note() -> str:
+    return KEYS_YUNE if YUNE_MCP else KEYS
+
+
 def append_prompt() -> str:  # i18n: model
     keys = extension.attr("keys_prompt")
-    text = APPEND.replace("{keys}", (keys() if keys else "") or KEYS)
+    text = APPEND.replace("{keys}", (keys() if keys else "") or keys_note())
     return text + YUNE_NOTE if YUNE_MCP else text
 
 
@@ -458,6 +471,7 @@ class Session:
         self.lock = asyncio.Lock()
         self.status = "idle"
         self.pending: dict[str, tuple[str, asyncio.Future]] = {}
+        self.asks: dict[tuple[str, str], dict] = {}     # ключи, которых ждёт агент: (имя, файл) → {rid, task, waiters}
         self.last_active = time.monotonic()
         self.live = ""
         self.live_sent = 0.0
@@ -977,6 +991,93 @@ class Session:
             self.pending.pop(rid, None)
             self._set_status("running" if self.client else "idle")
             self._live({"kind": "session", "session": self.public()})
+
+    # Ключ через MCP Yune (request_secret): вызов агента короткий (клиенты MCP рвут его на минуте), карточка живёт дольше —
+    # повторный вызов с тем же именем и файлом ждёт её же. Агент закончил ход — сохранённый ключ будит сессию.
+
+    async def ask_secret(self, name: str, purpose: str, path: str, wait: float) -> dict:
+        name = name.strip()
+        if not envfile.NAME_RE.match(name):
+            raise BridgeError("name — uppercase latin letters, digits and _")
+        owns = extension.attr("owns_secret")
+        full = os.path.join(self.row["cwd"], os.path.expanduser(path.strip() or ".env"))
+        try:
+            full = full if owns and owns(full) else await asyncio.to_thread(envfile.resolve, self.row["cwd"], path)
+        except envfile.SecretError as e:
+            raise BridgeError(str(e)) from None
+        key = (name, full)
+        ask = self.asks.get(key)
+        if not ask:
+            ask = self.asks[key] = {"rid": uuid.uuid4().hex[:12], "waiters": 0}
+            ask["task"] = asyncio.create_task(self._secret_flow(ask, key, purpose))
+        ask["waiters"] += 1
+        try:
+            result = await asyncio.wait_for(asyncio.shield(ask["task"]), wait)
+        except asyncio.TimeoutError:
+            return {"state": "waiting", "path": full}
+        finally:
+            ask["waiters"] -= 1
+        if self.asks.get(key) is ask:
+            del self.asks[key]
+        return result
+
+    async def _secret_flow(self, ask: dict, key: tuple[str, str], purpose: str) -> dict:
+        (name, path), rid = key, ask["rid"]
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = ("secret", fut)
+        self._event({"kind": "secret", "rid": rid, "name": name, "path": path, "purpose": purpose, "file": True})
+        if self.status == "running":
+            self._set_status("waiting")
+        self._live({"kind": "session", "session": self.public()})
+        try:
+            value = await fut
+        finally:
+            self.pending.pop(rid, None)
+            if self.status == "waiting":        # ход мог уже кончиться (idle) — тогда не трогаем
+                self._set_status("running")
+            self._live({"kind": "session", "session": self.public()})
+        if value is None:
+            result = {"state": "declined", "path": path}
+        else:
+            try:
+                result = await self._secret_save(path, name, value)
+            except (envfile.SecretError, OSError) as e:
+                result = {"state": "failed", "path": path, "error": str(e)}
+            except Exception:  # noqa: BLE001 — текст чужой ошибки не показываем: в нём может быть значение
+                log.error("[%s] secret %s was not saved", self.id, name)
+                result = {"state": "failed", "path": path, "error": "internal error"}
+            value = None
+        saved = result["state"] == "saved"
+        self._event({"kind": "secret_done", "rid": rid, "ok": saved, "path": path, "declined": result["state"] == "declined",
+                     "text": result.get("note") or result.get("error") or ""})
+        if not ask["waiters"]:
+            asyncio.create_task(self._secret_wake(ask, key, result))
+        return result
+
+    async def _secret_save(self, path: str, name: str, value: str) -> dict:
+        own = extension.attr("save_secret")
+        got = await own(path, name, value) if own else None
+        if got is not None:
+            return {"state": "saved", "path": path, "replaced": bool(got.get("replaced")), "note": got.get("note") or ""}
+        replaced = await asyncio.to_thread(envfile.save, path, name, value)
+        bare = await asyncio.to_thread(envfile.unignored, path)
+        return {"state": "saved", "path": path, "replaced": replaced,
+                "note": "The file is not in .gitignore — add it." if bare else ""}
+
+    async def _secret_wake(self, ask: dict, key: tuple[str, str], result: dict) -> None:
+        """Ответили, когда агент вызова не держал: спросит снова — получит итог; закончил ход — будим сессию."""
+        for _ in range(SECRET_WAKE_SEC // 2):
+            await asyncio.sleep(2)
+            if self.asks.get(key) is not ask:
+                return                          # агент сам спросил ещё раз
+            if self.status == "idle":
+                break
+        if self.asks.get(key) is ask:
+            del self.asks[key]
+        if result["state"] != "saved" or self.stopped or self.status != "idle":
+            return
+        await self._flush([q for q in self.outbox if not q.get("hold")],
+                          lead=f"[The owner entered {key[0]}: saved to {key[1]}. {result.get('note') or ''} Continue.]")
 
     async def _pre_tool(self, data: dict, tool_use_id, ctx) -> dict:
         """Хук PreToolUse: решение по режиму доступа раньше allow-правил настроек и режима SDK. full и чтение — без

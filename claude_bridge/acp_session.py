@@ -207,7 +207,7 @@ class AcpSession(Session):
         if not self.row["claude_id"]:
             extra = (sessions.SEND_FILE_NOTE + "\n" if sessions.LOCAL_BRIDGE else "") + (
                 sessions.YUNE_NOTE + "\n" if sessions.YUNE_MCP else "")
-            text = codex_session.PREAMBLE + extra + text
+            text = codex_session.preamble() + extra + text
         self.queue.append(text)
         self._set_status("running")
         if not self.lock.locked():

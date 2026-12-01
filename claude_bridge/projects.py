@@ -480,15 +480,31 @@ def _spotlight(name: str) -> list[str]:
     return [line for line in out.splitlines() if line and os.path.basename(line).lower() == name.lower()]
 
 
-def _walk(name: str) -> list[str]:
-    """Без Spotlight: обход домашней папки (и iCloud Drive) вглубь до FIND_DEPTH, не дольше FIND_SEC."""
-    found, low, stop = [], name.lower(), time.monotonic() + FIND_SEC
-    roots = [HOME] + ([ICLOUD] if os.path.isdir(ICLOUD) else [])
+def _walk_roots() -> list[str]:
+    """Корни для поиска папки по имени: домашняя, папки поиска проектов (roots), iCloud Drive и CloudStorage."""
+    raw = [HOME, *_search_roots()]
+    if os.path.isdir(ICLOUD):
+        raw.append(ICLOUD)
     cloud = os.path.join(HOME, "Library", "CloudStorage")      # Google Drive, Dropbox, OneDrive на Маке
     if os.path.isdir(cloud):
-        roots.append(cloud)
+        raw.append(cloud)
+    roots, seen = [], set()
+    for r in raw:
+        real = os.path.realpath(r)
+        if real not in seen and os.path.isdir(real):
+            seen.add(real)
+            roots.append(real)
+    return roots
+
+
+def _walk(name: str, exact: bool = False) -> list[str]:
+    """Без Spotlight: обход домашней папки, корней поиска (roots) и облаков вглубь до FIND_DEPTH, не дольше FIND_SEC."""
+    exact_hits, part_hits, low, stop = [], [], name.lower(), time.monotonic() + FIND_SEC
+    allow_partial = not exact and len(low) >= 2
+    roots = _walk_roots()
+    visited = set(roots)
     queue = collections.deque((r, 0) for r in roots)
-    while queue and time.monotonic() < stop and len(found) < FIND_MAX:
+    while queue and time.monotonic() < stop and len(exact_hits) < FIND_MAX:
         base, depth = queue.popleft()
         try:
             entries = list(os.scandir(base))
@@ -500,20 +516,26 @@ def _walk(name: str) -> list[str]:
                     continue
             except OSError:
                 continue
-            if e.name.lower() == low:
-                found.append(e.path)
-            if depth + 1 < FIND_DEPTH:
+            ename = e.name.lower()
+            if ename == low:
+                exact_hits.append(e.path)
+            elif allow_partial and low in ename and len(part_hits) < FIND_MAX:
+                part_hits.append(e.path)
+            if depth + 1 < FIND_DEPTH and e.path not in visited:
+                visited.add(e.path)
                 queue.append((e.path, depth + 1))
-    return found
+    return exact_hits + part_hits[:max(0, FIND_MAX - len(exact_hits))]
 
 
 def find(name: str, inside: list[str] | None = None) -> list[dict]:
-    """Папка по имени — когда её перетащили на сайт: браузер не отдаёт путь, только имя и что внутри (inside).
-    Совпавшие по содержимому — первыми; без доступа (access: False) — с пометкой, сайт подскажет, что включить."""
+    """Папка по имени — поиск в «Открыть папку» или когда папку перетащили на сайт (inside — имена внутри).
+    Совпавшие по содержимому и точному имени — первыми; без доступа (access: False) — с пометкой, сайт подскажет,
+    что включить."""
     name = (name or "").strip()
     if not name or "/" in name or len(name) > 255:
         return []
-    paths = _spotlight(name) or _walk(name)
+    low = name.lower()
+    paths = _spotlight(name) or _walk(name, exact=bool(inside))
     seen, items = set(), []
     for p in paths:
         real = os.path.realpath(p)
@@ -521,7 +543,7 @@ def find(name: str, inside: list[str] | None = None) -> list[dict]:
             continue
         seen.add(real)
         items.append(_dir_item(real, inside or []))
-    items.sort(key=lambda x: (-(x.get("hit") or 0), x["path"].count(os.sep), x["path"]))
+    items.sort(key=lambda x: (-(x.get("hit") or 0), x["name"].lower() != low, x["path"].count(os.sep), x["path"]))
     return items[:FIND_MAX]
 
 

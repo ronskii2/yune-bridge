@@ -110,6 +110,7 @@ TRIM_RESULT = 6000
 PLUGINS_DIR = os.path.join(DATA, "plugins")       # плагин «yune» сессии: скиллы Yune из каталога сайта (yune_plugin)
 FILES_DIR = os.path.join(DATA, "files")           # файлы сессии: присланные владельцем и показанные Claude
 MAX_FILE = 50 * 1024 * 1024
+DEDUPE_MIN = 100 * 1024                           # мельче — одинаковые копии не ищем
 
 def _model_arg(model: str | None) -> str | None:
     """Модель для Claude Code: его пункт default и пустая — не передаём (он берёт свою), остальное — как в его списке."""
@@ -1812,7 +1813,42 @@ class Bridge:
         if os.path.getsize(src) > MAX_FILE:
             raise BridgeError("file is larger than 50 MB")
         with open(src, "rb") as f:
-            return self.save_file(sid, os.path.basename(src), f.read())
+            data = f.read()
+        same = self._same_file(sid, data)
+        info = self.save_file(sid, os.path.basename(src), data)
+        if same:
+            self._link_copy(same, info["path"])
+        return info
+
+    def _same_file(self, sid: str, data: bytes) -> str | None:
+        """Файл этой же сессии с тем же содержимым: агент присылает один ролик много раз."""
+        if len(data) < DEDUPE_MIN:
+            return None
+        folder = self._file_dir(sid)
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) == len(data):
+                    with open(path, "rb") as f:
+                        if f.read() == data:
+                            return path
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _link_copy(same: str, path: str) -> None:
+        """Копия → жёсткая ссылка на прежний файл. Не умеет файловая система — остаётся обычная копия."""
+        tmp = path + ".link"
+        try:
+            os.link(same, tmp)
+            os.utime(tmp)            # срок хранения — от последнего показа
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def file_info(self, sid: str, fid: str) -> dict | None:
         if not fid or not all(c in "0123456789abcdef" for c in fid):

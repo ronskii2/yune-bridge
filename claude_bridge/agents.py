@@ -705,6 +705,13 @@ class Login:
                     os.replace(bak, GEMINI_CREDS)           # новый вход не случился — прежний на место
                     _status.pop("gemini", None)
             log.info("sign-in to %s: %s", self.agent, self.state)
+            if self.state == "done" and _on_login:
+                try:
+                    res = _on_login(self.agent)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:  # noqa: BLE001
+                    log.exception("on_login hook for %s", self.agent)
 
     async def _gemini_creds(self) -> None:
         """Gemini CLI после кода не выходит, а открывает свой экран: вход записан (oauth_creds.json новее старта) —
@@ -786,6 +793,15 @@ class Login:
                 pass
         if failed:
             self.state = "failed"
+
+
+_on_login = None
+
+
+def set_on_login(cb) -> None:
+    """Хук после успешного входа в агента (например, закрыть простаивающие процессы, чтобы перечитали логин)."""
+    global _on_login
+    _on_login = cb
 
 
 LOGINS: dict[str, Login] = {a: Login(a) for a in NAMES}

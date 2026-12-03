@@ -481,6 +481,7 @@ class Session:
         self.outbox: list[dict] = bridge.outbox(self.id)    # отложенные сообщения: ждут конца хода
         self.stopped = False                # «Стоп» — очередь ждёт владельца, а не уходит сама
         self.turn_failed = False            # ход упал (ошибка, лимит) — очередь тоже ждёт
+        self.close_after_turn = False       # закрыть процесс после хода (ошибка входа → перечитать коннекторы)
         self.compacted = False              # в ходе было сжатие контекста (compact_boundary)
         self.auto_resume = False            # ход запущен автопродолжением: снова лимит — ждём следующего окна
         self.limit_reset: float | None = None
@@ -755,6 +756,7 @@ class Session:
 
     async def close(self) -> None:
         async with self.lock:
+            self.close_after_turn = False
             client, self.client = self.client, None
             for _kind, fut in self.pending.values():
                 if not fut.done():
@@ -904,6 +906,10 @@ class Session:
 
     def _api_error(self, code: str, text: str) -> None:
         if code != "rate_limit":
+            if code == "authentication_failed":
+                # процесс стартовал с протухшим входом и не подгрузил коннекторы claude.ai —
+                # гасим после хода, чтобы следующий ход поднял свежий процесс с новым входом
+                self.close_after_turn = True
             self._event({"kind": "error", "code": code, "text": text[:2000]})
             return
         known = self.bridge.limit_rejected()
@@ -957,6 +963,10 @@ class Session:
     async def _after_turn(self) -> None:
         """Ход закончился: без ошибки и «Стоп» — отложенные сообщения уходят одним следующим сообщением."""
         failed, self.turn_failed = self.turn_failed, False
+        close, self.close_after_turn = self.close_after_turn, False
+        if close and self.client and self.status == "idle" and not self.pending:
+            log.info("[%s] auth error — closing process so next turn reloads sign-in and connectors", self.id)
+            await self.close()
         if failed or self.stopped:
             return
         self.auto_resume = False
@@ -1276,7 +1286,7 @@ class Session:
         """Сообщения — в ленту и агенту одним сообщением (несколько отложенных — одним, через пустую строку). lead — текст
         агенту перед ними («лимит восстановился — продолжай»); сообщений нет — в ленте «продолжай» (auto: resume)."""
         if self.status == "idle":
-            self.turn_failed = self.stopped = False
+            self.turn_failed = self.stopped = self.close_after_turn = False
         self._unqueue([q for q in items if q["qid"] in {o["qid"] for o in self.outbox}])
         answer, images = None, []
         if lead and not items:
@@ -1347,7 +1357,7 @@ class Session:
         доступа, они стали бы указаниями для выжимки."""
         if (self.row.get("agent") or "claude") != "claude" or self.status != "idle":
             raise BridgeError("compact: Claude Code, idle only")     # сайт кнопку иначе не показывает
-        self.turn_failed = self.stopped = False
+        self.turn_failed = self.stopped = self.close_after_turn = False
         await self._submit("/compact", [])          # конец — событие compact_boundary («Контекст сжат») и итог хода
 
     # ── «!» в поле сайта: команда владельца в терминале машины (как «!» в Claude Code; владелец 26.11.2026) ──────────
@@ -1945,6 +1955,19 @@ class Bridge:
             log.info("[%s] cache expires soon — auto compact", session.id)
             session._event({"kind": "note", "code": "auto_compact"})      # текст — на языке сайта (server.js noteText)
             await session.compact()
+
+    async def close_idle_agent(self, agent: str) -> None:
+        """После успешного входа в агента гасим его простаивающие процессы, чтобы следующий ход поднялся с новым
+        входом и свежезагруженными коннекторами."""
+        for session in list(self.sessions.values()):
+            if (session.row.get("agent") or "claude") != agent:
+                continue
+            if not session.client or session.status != "idle" or session.pending:
+                continue
+            if agent == "claude" and await self._bg_commands(session.client):
+                continue
+            log.info("[%s] %s signed in — closing idle process to reload auth", session.id, agent)
+            await session.close()
 
     async def shutdown(self) -> None:
         for session in list(self.sessions.values()):

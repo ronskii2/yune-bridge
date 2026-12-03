@@ -251,6 +251,7 @@ async def require_token(request, handler):
 def make_app(bridge: Bridge) -> web.Application:
     app = web.Application(client_max_size=60 * 1024 * 1024, middlewares=[require_token])
     r = app.router
+    agents.set_on_login(bridge.close_idle_agent)
 
     async def meta(request):
         extra = extension.attr("meta")

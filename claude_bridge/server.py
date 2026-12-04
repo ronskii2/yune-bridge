@@ -37,6 +37,9 @@ WebSocket моста; на машине, где работает сам сайт
   POST /sessions/{id}/asksecret      {name, purpose, path, wait} → {state: waiting | saved | declined | failed, …}
   POST /sessions/{id}/permit         {rid, decision: allow | deny | all, text?}   ответ на просьбу разрешения (режим ask)
   POST /sessions/{id}/stop | compact | delete
+  POST /sessions/{id}/ultrareview    {args?, confirm} — «/code-review ultra» (Claude Code): confirm false — превью от Claude
+                                     Code (что проверит, примерная цена), ничего не запускает; true — платный запуск в облаке,
+                                     находки придут в сессию сами
   POST /sessions/{id}/rewind         {event_id, text?, files?: [fid], answers?: {вопрос: ответ}, answer?}   откат до сообщения/вопроса
   POST /sessions/{id}/snooze         {on: bool}   «Отложить» на сайте — автосжатие такую не трогает
   POST /sessions/{id}/rename         {title, if_title?}   if_title — только если название всё ещё такое (автоназвание)
@@ -490,7 +493,9 @@ def make_app(bridge: Bridge) -> web.Application:
                 session.resolve(str(body.get("rid")), "permission", {"decision": decision, "text": said})
             elif name == "background":         # фоновые команды Claude этой сессии — строка «В фоне» на сайте
                 from .sessions import bg_list
-                return _json({"ok": True, "items": await bg_list(session.client) if session.client else []})
+                # review — идущая облачная проверка: её итог тоже ещё впереди (поручения ждут его, agent_machines)
+                return _json({"ok": True, "items": await bg_list(session.client) if session.client else [],
+                              "review": session.public()["review"]})
             elif name == "bgstop":
                 from .sessions import bg_kill
                 try:
@@ -504,6 +509,10 @@ def make_app(bridge: Bridge) -> web.Application:
                 await session.stop()
             elif name == "compact":
                 await session.compact()
+            elif name == "ultrareview":        # «/code-review ultra»: confirm false — превью и цена, true — платный запуск
+                return _json({"ok": True, **await session.ultrareview(str(body.get("args") or ""),
+                                                                      body.get("confirm") is True),
+                              "session": session.public()})
             elif name == "rewind":
                 try:
                     ev_id = int(body.get("event_id") or 0)

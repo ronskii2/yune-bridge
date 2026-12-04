@@ -98,6 +98,9 @@ CLI = agents.CLAUDE_CLI
 # Процесс claude — ~300 МБ; кеш промпта у API живёт 5 минут, держать процесс дольше — только память (15.11.2026)
 IDLE_CLOSE_SEC = 10 * 60
 BG_MAX_SEC = 6 * 3600
+# Облачная проверка /code-review ultra (Session.ultrareview): находки Claude Code присылает в сессию сам (task-notification)
+# — пока она идёт, процесс не гасим; дольше этого не ждём (у «claude ultrareview» по умолчанию 45 минут)
+REVIEW_MAX_SEC = 60 * 60
 # Автосжатие (переключатель «auto_compact», сайт — в окне лимитов): за столько до конца часового кэша подписки простаивающая
 # сессия с контекстом от AUTO_COMPACT_MIN_TOKENS сама делает /compact. Порог 100k (владелец 22.11.2026): сжатие — лишний
 # вызов с чтением всего контекста, а у 50–70k выжимка с подтянутыми файлами выходит почти того же размера
@@ -489,6 +492,7 @@ class Session:
         self.access_told: str | None = None     # режим доступа, о котором агент уже знает в этом процессе моста
         self.shells: dict[str, dict] = {}       # «!» с сайта: идущие команды владельца (shid → процесс)
         self.shell_ctx: list[dict] = []         # их итоги — агенту вместе со следующим сообщением владельца
+        self.review: dict | None = None         # идущая облачная проверка (ultrareview): {task, until, url}
 
     steer = True                            # сообщение посреди хода агент берёт на следующем шаге (у Codex — нет)
     access_notes = ACCESS_NOTE              # о режиме доступа — агенту (у Codex — про песочницу)
@@ -516,7 +520,10 @@ class Session:
                 "access": self.access, "access_modes": list(self.access_modes),
                 "shell": True,                  # мост умеет «!» — команду владельца в терминале (shell); старые — без поля
                 # права агента (rules.py): есть — сессия идёт от агента Yune, мост проверяет каждое действие
-                "rules": self.rules}
+                "rules": self.rules,
+                # идёт облачная проверка /code-review ultra: находки придут в сессию сами (ultrareview)
+                "review": ({"url": self.review.get("url"), "until": self.review["until"]}
+                           if getattr(self, "review", None) else None)}
 
     @property
     def rules(self) -> dict | None:
@@ -865,6 +872,13 @@ class Session:
             elif msg.subtype == "compact_boundary":
                 self.compacted = True
                 self._event({"kind": "note", "code": "compacted", "text": "Context compacted"})   # text — старым сайтам
+            elif msg.subtype in ("task_notification", "task_updated") and self.review:
+                data = msg.data or {}
+                status = data.get("status") or (data.get("patch") or {}).get("status")
+                if data.get("task_id") == self.review.get("task") and status in ("completed", "failed", "stopped", "killed"):
+                    log.info("[%s] ultrareview %s", self.id, status)
+                    self.review = None
+                    self._live({"kind": "session", "session": self.public()})
             return
         if isinstance(msg, ResultMessage):
             self.live = ""
@@ -1365,6 +1379,63 @@ class Session:
         self.turn_failed = self.stopped = self.close_after_turn = False
         await self._submit("/compact", [])          # конец — событие compact_boundary («Контекст сжат») и итог хода
 
+    async def ultrareview(self, args: str, confirm: bool) -> dict:
+        """Облачная проверка «/code-review ultra» — запросом хоста SDK ultrareview_launch (как у VS Code), а не текстом:
+        слэш-команде в сессии без окна Claude Code оплату не подтверждает. confirm=False — только превью от Claude Code
+        (что проверит, примерная цена; ничего не запускает и не списывает) — ответ сразу. confirm=True — запуск с
+        согласием на оплату из usage credits аккаунта Claude: сборка и загрузка ветки бывают долгими, поэтому фоном —
+        итог событием в ленте, ошибка — текстом и итогом хода с ошибкой (их ждёт поручение). Находки Claude Code
+        пришлёт в сессию сам (task-notification) — процесс держим до них (sweep, REVIEW_MAX_SEC)."""
+        if (self.row.get("agent") or "claude") != "claude":
+            raise BridgeError("ultrareview: Claude Code sessions only")
+        if self.status != "idle" or self.pending:
+            raise BridgeError("ultrareview: the session is busy")
+        if self.review and self.review["until"] > time.time():
+            raise BridgeError("ultrareview: a review is already running in this session")
+        args = " ".join(str(args or "").split())[:500]
+        await self._ensure()
+        request = {"subtype": "ultrareview_launch", "args": args, "confirm": bool(confirm)}
+        if not confirm:
+            res = await self._control(request, 50)
+            return {"status": res.get("status") or "error",
+                    **{k: res[k] for k in ("body", "message", "billingNote", "actionUrl") if res.get(k)}}
+        self.last_active = time.monotonic()
+        self.review = {"task": None, "until": time.time() + REVIEW_MAX_SEC, "url": None}
+        self._event({"kind": "user", "text": "/code-review ultra" + (f" {args}" if args else "")})
+        asyncio.create_task(self._ultrareview_launch(request))
+        return {"status": "starting"}
+
+    async def _control(self, request: dict, timeout: float) -> dict:
+        query = getattr(self.client, "_query", None)
+        if query is None or not hasattr(query, "_send_control_request"):
+            raise BridgeError("ultrareview: this Claude Agent SDK can't send host requests — update the bridge")
+        try:
+            res = await query._send_control_request(request, timeout=timeout)
+        except Exception as e:  # noqa: BLE001 — старый Claude Code отвечает «unknown subtype»: обновить claude
+            raise BridgeError(f"ultrareview: {e}") from None
+        return res if isinstance(res, dict) else {}
+
+    async def _ultrareview_launch(self, request: dict) -> None:
+        try:
+            res = await self._control(request, 900)
+            error = "" if res.get("status") == "launched" else (
+                f"{res.get('message') or res.get('body') or res.get('status') or 'no answer'}"
+                + (f" → {res['actionUrl']}" if res.get("actionUrl") else ""))
+        except BridgeError as e:
+            res, error = {}, str(e)
+        if error:
+            log.warning("[%s] ultrareview did not start: %s", self.id, error[:300])
+            self.review = None
+            self._event({"kind": "text", "text": f"Ultrareview did not start: {error[:3000]}"})
+            self._event({"kind": "result", "cost": 0, "ms": 0, "turns": 0, "error": True, "errors": [error[:300]]})
+        else:
+            log.info("[%s] ultrareview launched: task %s", self.id, res.get("taskId"))
+            self.review = {"task": res.get("taskId"), "until": time.time() + REVIEW_MAX_SEC, "url": res.get("sessionUrl")}
+            self._event({"kind": "note", "code": "ultrareview", "text": str(res.get("message") or "Ultrareview launched")[:3000],
+                         "url": res.get("sessionUrl")})
+        self.last_active = time.monotonic()
+        self._live({"kind": "session", "session": self.public()})
+
     async def rewind(self, event_id: int, text: str = "", fids: list[str] | None = None,
                      answers: dict | None = None, answer: dict | None = None) -> dict:
         """Откат текущей сессии Claude Code до выбранного сообщения пользователя или вопроса (AskUserQuestion):
@@ -1706,7 +1777,7 @@ class Bridge:
         настройками (resume). Идущий ход, ждущий ответа владельца и фоновые команды не трогаем — подхватят настройку,
         когда процесс погаснет сам (sweep)."""
         for session in list(self.sessions.values()):
-            if (session.client and session.status == "idle" and not session.pending
+            if (session.client and session.status == "idle" and not session.pending and not session.review
                     and (session.row.get("agent") or "claude") == "claude"
                     and not await self._bg_commands(session.client)):
                 log.info("[%s] settings changed — closing idle process", session.id)
@@ -2032,6 +2103,11 @@ class Bridge:
             for session in list(self.sessions.values()):
                 if (session.client and session.status == "idle" and not session.pending
                         and now - session.last_active > IDLE_CLOSE_SEC):
+                    if session.review:          # облачная проверка: её находки придут только в живой процесс
+                        if session.review["until"] > time.time():
+                            continue
+                        log.info("[%s] ultrareview: no findings in %d min — closing", session.id, REVIEW_MAX_SEC // 60)
+                        session.review = None
                     bg = await self._bg_commands(session.client)
                     if bg and now - session.last_active < BG_MAX_SEC:
                         if not getattr(session, "bg_logged", False):
@@ -2073,7 +2149,7 @@ class Bridge:
         for session in list(self.sessions.values()):
             if (session.row.get("agent") or "claude") != agent:
                 continue
-            if not session.client or session.status != "idle" or session.pending:
+            if not session.client or session.status != "idle" or session.pending or session.review:
                 continue
             if agent == "claude" and await self._bg_commands(session.client):
                 continue

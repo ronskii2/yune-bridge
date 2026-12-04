@@ -5,7 +5,7 @@
 ни ключей, ни переменных окружения (кроме версий рантаймов из env образа: PG_MAJOR, PYTHON_VERSION, NODE_VERSION,
 NGINX_VERSION).
 
-  GET /security?fresh=1  →  {ok, at, os, updates, reboot, images, listeners, runtimes, errors}
+  GET /security?fresh=1  →  {ok, at, os, updates, reboot, images, listeners, runtimes, hardening, pq, errors}
 
 - updates — ожидающие обновления: apt (источник: обновления безопасности Ubuntu/Debian или сторонний репозиторий —
   их unattended-upgrades сам не ставит), dnf, softwareupdate (macOS), Homebrew (только «устарело», без CVE), Windows
@@ -19,6 +19,12 @@ NGINX_VERSION).
   sshd: первое значение главное, Include на месте), защита от подбора (fail2ban, crowdsec), файрвол (ufw, firewalld,
   nftables; macOS — встроенный; Windows — профили), автообновления безопасности (unattended-upgrades), FileVault,
   есть ли у машины адрес mesh-VPN (общий диапазон CGNAT, RFC 6598) — тогда SSH можно держать только в ней. Только флаги — ни строк конфигов, ни правил файрвола. Не удалось прочитать — None, не «выключено».
+- pq — постквантовая защита (владелец 05.12.2026): чем машина договаривается о ключах — версии и списки алгоритмов,
+  без ключей и содержимого конфигов: OpenSSH-клиент (`ssh -Q kex`) и KexAlgorithms из sshd_config, системный OpenSSL
+  и OpenSSL Python самого моста (ML-KEM в TLS — с 3.5), mesh-VPN (гибридное рукопожатие — с 1.106), Xray (с 26.9.8
+  требует ML-KEM), клиенты на sing-box (Hiddify: REALITY без ML-KEM), конфиги WireGuard, которые читаются без root
+  (сколько пиров и у скольких PresharedKey), age и шифрование секретов на нём (PQ-ключи age — с 1.3; из файла ключей —
+  только сколько классических и PQ, по префиксу), macOS (ML-KEM в системном TLS — с 26) и версии браузеров.
 
 Кэш — CACHE_SEC: сайт спрашивает раз в сутки, ручная «Проверить» — с fresh=1.
 """
@@ -30,8 +36,10 @@ import ipaddress
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
+import ssl
 import time
 
 CACHE_SEC = 3600
@@ -54,9 +62,9 @@ async def get(fresh: bool = False) -> dict:
             return _cache[1]
         errors: list[str] = []
         out = {"at": time.time(), "os": _os_info(), "updates": [], "reboot": {"required": False},
-               "images": [], "listeners": [], "runtimes": {}, "hardening": {}, "errors": errors}
+               "images": [], "listeners": [], "runtimes": {}, "hardening": {}, "pq": {}, "errors": errors}
         for key, step in (("updates", _updates), ("reboot", _reboot), ("images", _images),
-                          ("listeners", _listeners), ("runtimes", _runtimes), ("hardening", _hardening)):
+                          ("listeners", _listeners), ("runtimes", _runtimes), ("hardening", _hardening), ("pq", _pq)):
             try:
                 out[key] = await step()
             except Exception as e:          # один шаг не должен прятать остальные
@@ -65,10 +73,11 @@ async def get(fresh: bool = False) -> dict:
         return out
 
 
-async def _run(*cmd: str, timeout: int = CMD_SEC, env: dict | None = None) -> tuple[int, str]:
+async def _run(*cmd: str, timeout: int = CMD_SEC, env: dict | None = None, stderr: bool = False) -> tuple[int, str]:
     if not shutil.which(cmd[0]):
         return 127, ""
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.STDOUT if stderr else asyncio.subprocess.DEVNULL,
                                                 stdin=asyncio.subprocess.DEVNULL, env=env)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
@@ -435,7 +444,8 @@ def _sshd(path: str = SSHD_CONFIG) -> dict | None:
     password = flag("passwordauthentication", "yes")
     return {"password": None if password is None else password == "yes",
             "root": flag("permitrootlogin", "prohibit-password"),
-            "ports": sorted(set(ports)) or ([] if state["blind"] else [22])}
+            "ports": sorted(set(ports)) or ([] if state["blind"] else [22]),
+            "kex": seen.get("kexalgorithms")}     # None — не задано (значения OpenSSH по умолчанию) или не прочитали
 
 
 MESH = ipaddress.IPv4Network((0x64400000, 10))      # RFC 6598 (CGNAT): адреса машин в mesh-VPN
@@ -514,4 +524,156 @@ async def _hardening() -> dict:
     elif system == "Windows":
         profiles = _json_list(await _ps(PS_FIREWALL, timeout=30))
         out["firewall"] = all(bool(p.get("e")) for p in profiles) if profiles else None
+    return out
+
+
+# ── постквантовая защита ─────────────────────────────────────────────────────
+
+PQ_KEX = ("mlkem768x25519-sha256", "sntrup761x25519-sha512@openssh.com", "sntrup761x25519-sha512")
+# Названия программ, которые ищем: общеизвестные продукты, не чья-то инфраструктура (export.py пропускает их только здесь)
+MESH_CLI = "tailscale"          # stoplist: product
+SECRETS_CLI = "sops"            # stoplist: product
+XRAY_PATHS = ("xray", "/usr/local/bin/xray", "/usr/bin/xray", "/usr/local/x-ui/bin/xray-linux-amd64",
+              "/usr/local/x-ui/bin/xray-linux-arm64", "/opt/homebrew/bin/xray")
+WG_GLOBS = ("/etc/wireguard/*.conf", "/usr/local/etc/wireguard/*.conf", "/opt/homebrew/etc/wireguard/*.conf",
+            "/etc/amnezia/amneziawg/*.conf", "~/.config/wireguard/*.conf", "~/wireguard/*.conf")
+AGE_KEYS = (f"~/.config/{SECRETS_CLI}/age/keys.txt", f"~/Library/Application Support/{SECRETS_CLI}/age/keys.txt")
+MAC_APPS = {MESH_CLI: MESH_CLI.capitalize(), "hiddify": "Hiddify", "chrome": "Google Chrome", "edge": "Microsoft Edge",
+            "brave": "Brave Browser", "firefox": "Firefox", "wireguard": "WireGuard", "streisand": "Streisand"}
+
+
+def _ver(text: str, prefix: str = "") -> str:
+    m = re.search(re.escape(prefix) + r"v?(\d+(?:\.\d+)+(?:p\d+)?)", text or "")
+    return m.group(1) if m else ""
+
+
+def _exe(*names: str) -> str | None:
+    for n in names:
+        if os.path.isabs(n):
+            if os.path.isfile(n) and os.access(n, os.X_OK):
+                return n
+        elif shutil.which(n):
+            return shutil.which(n)
+    return None
+
+
+def _mac_app(name: str) -> str | None:
+    for base in ("/Applications", os.path.expanduser("~/Applications")):
+        path = os.path.join(base, name + ".app", "Contents", "Info.plist")
+        try:
+            with open(path, "rb") as f:
+                info = plistlib.load(f)
+            return str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "?")
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+    return None
+
+
+def _bridge_remote() -> bool:
+    """Мост ходит к сайту через Интернет (TLS Python) — или он на том же сервере (сокет / loopback), и TLS не нужен."""
+    try:
+        with open(os.path.expanduser("~/.yune-bridge/config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return False
+    resolve = str(cfg.get("resolve") or "")
+    if not cfg.get("site"):
+        return False
+    try:
+        return not (resolve and ipaddress.ip_address(resolve).is_loopback)
+    except ValueError:
+        return True
+
+
+def _wireguard() -> list[dict]:
+    """Конфиги WireGuard, которые читаются без root: сколько пиров и у скольких PresharedKey (без самих ключей)."""
+    out = []
+    for pat in WG_GLOBS:
+        for path in sorted(glob.glob(os.path.expanduser(pat)))[:20]:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read(200_000)
+            except OSError:
+                continue
+            peers = len(re.findall(r"^\s*\[Peer\]", text, re.M | re.I))
+            psk = len(re.findall(r"^\s*PresharedKey\s*=\s*\S", text, re.M | re.I))
+            if peers:
+                out.append({"file": os.path.basename(path), "peers": peers, "psk": psk})
+    return out
+
+
+def _age_keys() -> dict | None:
+    """Файл ключей age для шифрования секретов: только сколько классических (X25519) и постквантовых — по префиксу, ключи не читаем
+    дальше префикса и никуда не отдаём."""
+    paths = [os.environ.get(SECRETS_CLI.upper() + "_AGE_KEY_FILE", "")] + [os.path.expanduser(p) for p in AGE_KEYS]
+    for path in paths:
+        if not path or not os.path.isfile(path):
+            continue
+        classic = pq = 0
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("AGE-SECRET-KEY-PQ-"):
+                        pq += 1
+                    elif line.startswith("AGE-SECRET-KEY-1"):
+                        classic += 1
+        except OSError:
+            return None
+        return {"classic": classic, "pq": pq}
+    return None
+
+
+async def _pq() -> dict:
+    system = platform.system()
+    out: dict = {"python_tls": {"version": ssl.OPENSSL_VERSION, "info": list(ssl.OPENSSL_VERSION_INFO[:3]),
+                                "remote": _bridge_remote()}}
+    code, text = await _run("ssh", "-V", timeout=15, stderr=True)
+    if code != 127:
+        code, kex = await _run("ssh", "-Q", "kex", timeout=15)
+        out["ssh"] = {"version": _ver(text, "_") or _ver(text),
+                      "pq": sorted(k for k in kex.split() if k in PQ_KEX) if code == 0 and kex.strip() else None}
+    if system == "Linux":
+        code, text = await _run("openssl", "version", timeout=15)
+        if code == 0 and text.startswith("OpenSSL"):
+            out["openssl"] = _ver(text)
+    apps: dict = {}
+    if system == "Darwin":
+        apps = {k: v for k, v in ((k, _mac_app(name)) for k, name in MAC_APPS.items()) if v}
+    elif system == "Linux":
+        for key, cmd in (("chrome", "google-chrome"), ("chrome", "chromium"), ("firefox", "firefox")):
+            if key not in apps and shutil.which(cmd):
+                code, text = await _run(cmd, "--version", timeout=15)
+                if code == 0 and _ver(text):
+                    apps[key] = _ver(text)
+        if _exe("hiddify", "/opt/Hiddify/hiddify", "/opt/hiddify/hiddify"):
+            apps["hiddify"] = "?"
+    elif system == "Windows":
+        local = os.environ.get("LOCALAPPDATA", "")
+        for path in (os.path.join(local, "Programs", "Hiddify"), r"C:\Program Files\Hiddify"):
+            if local and os.path.isdir(path):
+                apps["hiddify"] = "?"
+    ts = _exe(MESH_CLI, os.path.join(r"C:\Program Files", MESH_CLI.capitalize(), MESH_CLI + ".exe"))
+    if ts:
+        code, text = await _run(ts, "version", timeout=15)
+        if code == 0 and _ver(text.splitlines()[0] if text else ""):
+            apps[MESH_CLI] = _ver(text.splitlines()[0])
+    xray = _exe(*XRAY_PATHS) or next((p for p in sorted(glob.glob("/usr/local/x-ui/bin/xray-*"))
+                                      if os.access(p, os.X_OK)), None)
+    if xray:
+        code, text = await _run(xray, "version", timeout=15)
+        if code == 0 and _ver(text):
+            apps["xray"] = _ver(text)
+    sb = _exe("sing-box")
+    if sb:
+        code, text = await _run(sb, "version", timeout=15)
+        apps["sing-box"] = _ver(text) or "?"
+    for name in ("age", SECRETS_CLI):
+        if shutil.which(name):
+            code, text = await _run(name, "--version", timeout=15)
+            if code == 0 and _ver(text):
+                apps[name] = _ver(text)
+    out["apps"] = apps
+    out["wireguard"] = _wireguard()
+    out["age_keys"] = _age_keys()
     return out

@@ -37,6 +37,7 @@ WebSocket моста; на машине, где работает сам сайт
   POST /sessions/{id}/asksecret      {name, purpose, path, wait} → {state: waiting | saved | declined | failed, …}
   POST /sessions/{id}/permit         {rid, decision: allow | deny | all, text?}   ответ на просьбу разрешения (режим ask)
   POST /sessions/{id}/stop | compact | delete
+  POST /sessions/{id}/rewind         {event_id, text?, files?: [fid], answers?: {вопрос: ответ}, answer?}   откат до сообщения/вопроса
   POST /sessions/{id}/snooze         {on: bool}   «Отложить» на сайте — автосжатие такую не трогает
   POST /sessions/{id}/rename         {title, if_title?}   if_title — только если название всё ещё такое (автоназвание)
   POST /sessions/{id}/settings       {model?, effort?, access?: full | ask | read}   access — режим доступа сессии
@@ -503,6 +504,21 @@ def make_app(bridge: Bridge) -> web.Application:
                 await session.stop()
             elif name == "compact":
                 await session.compact()
+            elif name == "rewind":
+                try:
+                    ev_id = int(body.get("event_id") or 0)
+                except (TypeError, ValueError):
+                    return _error("event_id must be a number")
+                if ev_id <= 0:
+                    return _error("event_id must be a positive number")
+                fids = body.get("files") if isinstance(body.get("files"), list) else []
+                answers = body.get("answers") if isinstance(body.get("answers"), dict) else None
+                if answers is not None:
+                    answers = {str(k)[:TRIM_KEY]: str(v)[:4000] for k, v in answers.items()}
+                answer = body.get("answer") if isinstance(body.get("answer"), dict) else None
+                res = await session.rewind(ev_id, str(body.get("text") or "")[:50000],
+                                           [str(f) for f in fids], answers, answer)
+                return _json({"ok": True, **res})
             elif name == "shell":                # «!» в поле сайта — команда владельца в терминале машины
                 return _json({"ok": True, "shid": await session.shell(str(body.get("cmd") or "")[:8000])})
             elif name == "shellstop":

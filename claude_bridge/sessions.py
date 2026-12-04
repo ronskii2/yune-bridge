@@ -86,7 +86,7 @@ try:                                 # мост на ПК может стоят�
 except ImportError:  # pragma: no cover
     RateLimitEvent = None
 
-from . import agents, envfile, extension, outside, projects, yune_plugin
+from . import agents, envfile, extension, outside, projects, rewind, yune_plugin
 from . import rules as agent_rules
 
 warnings.filterwarnings("ignore", message="can_use_tool will not be invoked")
@@ -183,6 +183,7 @@ The session runs from the owner's website: they see your replies and steps in th
 text is transcribed automatically and may contain recognition errors; understand by meaning and ask again only if the
 meaning is really unclear.
 Questions with options — only via the AskUserQuestion tool: on the site it becomes a card with buttons.
+When editing Canva designs via Canva MCP (edit-design), always commit changes immediately (finalize="commit") instead of keeping a transaction open (keep_open) while waiting for confirmation — open transactions expire on Canva's servers, and the user can always revert in Canva's Version History or ask for follow-up edits.
 {keys}Never print a key's value (no cat/echo/grep on the file that holds it): if a command needs it, take it from the
 file (source, $VAR).
 To show the owner a file (a screenshot of your work, an image, PDF, archive, log) — use the mcp__lozhka__send_file
@@ -833,24 +834,28 @@ class Session:
         if isinstance(msg, AssistantMessage):
             self._set_status("running")
             parent = msg.parent_tool_use_id
+            msg_uuid = getattr(msg, "uuid", None)
             for block in msg.content:
                 if isinstance(block, TextBlock) and block.text.strip():
-                    self._event({"kind": "text", "text": block.text, "parent": parent})
+                    self._event({"kind": "text", "text": block.text, "parent": parent,
+                                 **({"uuid": msg_uuid} if msg_uuid else {})})
                     if not parent:
                         self.live = ""
                 elif isinstance(block, ToolUseBlock):
                     self._event({"kind": "tool", "tid": block.id, "name": block.name, "input": _trim(block.input),
-                                 "parent": parent})
+                                 "parent": parent, **({"uuid": msg_uuid} if msg_uuid else {})})
             if msg.error:
                 self._event({"kind": "error", "code": str(msg.error), "text": ""})
             return
         if isinstance(msg, UserMessage):
+            msg_uuid = getattr(msg, "uuid", None)
             if isinstance(msg.content, list):
                 for block in msg.content:
                     if isinstance(block, ToolResultBlock):
                         self._event({"kind": "tool_result", "tid": block.tool_use_id, "error": bool(block.is_error),
                                      "text": _trim(_result_text(block.content), TRIM_RESULT),
-                                     "parent": msg.parent_tool_use_id})
+                                     "parent": msg.parent_tool_use_id,
+                                     **({"uuid": msg_uuid} if msg_uuid else {})})
             return
         if isinstance(msg, SystemMessage):
             if msg.subtype == "init":
@@ -1359,6 +1364,112 @@ class Session:
             raise BridgeError("compact: Claude Code, idle only")     # сайт кнопку иначе не показывает
         self.turn_failed = self.stopped = self.close_after_turn = False
         await self._submit("/compact", [])          # конец — событие compact_boundary («Контекст сжат») и итог хода
+
+    async def rewind(self, event_id: int, text: str = "", fids: list[str] | None = None,
+                     answers: dict | None = None, answer: dict | None = None) -> dict:
+        """Откат текущей сессии Claude Code до выбранного сообщения пользователя или вопроса (AskUserQuestion):
+        хвост событий после точки удаляется, транскрипт Claude форкается в новый claude_id, и ход сразу запускается
+        с новым текстом или новым ответом на вопрос."""
+        if (self.row.get("agent") or "claude") != "claude":
+            raise BridgeError("rewind is only supported for Claude Code")
+        row = self.bridge.db.execute(
+            "SELECT id, data FROM events WHERE session = ? AND id = ?", (self.id, int(event_id))
+        ).fetchone()
+        if not row:
+            raise BridgeError("event not found")
+        target = json.loads(row["data"] or "{}")
+        kind = target.get("kind")
+        if kind not in ("user", "question"):
+            raise BridgeError("can only rewind to a message or question")
+
+        clean_fids = [str(f) for f in (fids or [])[:20] if f]
+        if kind == "user":
+            text = (text or "").strip()
+            files = [f for f in (self.bridge.file_info(self.id, fid) for fid in clean_fids) if f]
+            if not text and not files:
+                raise BridgeError("empty message")
+            prior_rows = self.bridge.db.execute(
+                "SELECT id, data FROM events WHERE session = ? AND id < ? ORDER BY id",
+                (self.id, int(event_id)),
+            ).fetchall()
+            user_index = 0
+            for r in prior_rows:
+                ev = json.loads(r["data"] or "{}")
+                if ev.get("kind") == "user" and not ev.get("parent"):
+                    user_index += 1
+            after_id = int(prior_rows[-1]["id"]) if prior_rows else 0
+            old_claude_id = self.row.get("claude_id")
+            if user_index == 0 or not old_claude_id:
+                new_claude_id = None
+            else:
+                try:
+                    new_claude_id = await asyncio.to_thread(
+                        rewind.fork_before_user, old_claude_id, user_index,
+                        str(target.get("text") or ""), target.get("uuid"), self.row.get("title"),
+                    )
+                except (FileNotFoundError, ValueError) as e:
+                    raise BridgeError(str(e)) from None
+        else:
+            if not isinstance(answers, dict) or not answers:
+                raise BridgeError("answers must be an object")
+            rid = str(target.get("rid") or "")
+            old_claude_id = self.row.get("claude_id")
+            if not rid or not old_claude_id:
+                raise BridgeError("session history not found")
+            matched = match_answers(target.get("questions") or [], answers)
+            try:
+                new_claude_id, qmode = await asyncio.to_thread(
+                    rewind.fork_for_question, old_claude_id, rid, matched, self.row.get("title"),
+                )
+            except (FileNotFoundError, ValueError) as e:
+                raise BridgeError(str(e)) from None
+            after_id = int(event_id)
+
+        self.stopped = True
+        self.cancel_resume()
+        if self.outbox:
+            self._unqueue(list(self.outbox))
+        self.shell_ctx.clear()
+        self.live = ""
+        await self.close()
+
+        row_max = self.bridge.db.execute(
+            "SELECT MAX(id) AS n FROM events WHERE session = ?", (self.id,)
+        ).fetchone()
+        upto_id = int(row_max["n"] or 0) if row_max else 0
+        self.bridge.db.execute("DELETE FROM events WHERE session = ? AND id > ?", (self.id, after_id))
+        self.bridge.update(
+            self.id, claude_id=new_claude_id, cache_at=None, cache_ttl=None,
+            context=None, ctx_tokens=None, resume_at=None,
+        )
+        self.answer_mode = None
+        self.access_told = None
+        self.compacted = False
+        self.turn_failed = False
+        self.stopped = False
+        self.close_after_turn = False
+        self.bridge.publish({"session": self.id, "kind": "rewound", "after_id": after_id, "upto_id": upto_id})
+        self._live({"kind": "session", "session": self.public()})
+
+        if kind == "user":
+            await self.send(text, clean_fids, answer, mode="auto")
+        else:
+            self._event({"kind": "answer", "rid": rid, "answers": matched})
+            files = [f for f in (self.bridge.file_info(self.id, fid) for fid in clean_fids) if f]
+            images = [f["path"] for f in files if f["mime"].startswith("image/")]
+            if qmode == "answered":
+                prompt = "Continue using my updated answer to your question above."
+            else:
+                pairs = "\n".join(f"- {q} → {a}" for q, a in matched.items())
+                prompt = f"Answering your previous question:\n{pairs}\n\nContinue with these answers in mind."
+            if files:
+                prompt += "\n\nFiles from the owner:\n" + "\n".join(
+                    f"- {f['path']} ({f['name']}, {f['mime']})" for f in files
+                )
+            prompt = self._with_intro(prompt) + self._answer_note(answer) + self._access_note()
+            self._live({"kind": "session", "session": self.public()})
+            await self._submit(prompt, images)
+        return {"after_id": after_id, "upto_id": upto_id, "session": self.public()}
 
     # ── «!» в поле сайта: команда владельца в терминале машины (как «!» в Claude Code; владелец 26.11.2026) ──────────
     # Выполняет мост, не агент: в папке сессии, от пользователя моста, оболочкой входа (zsh/bash; Windows — PowerShell),

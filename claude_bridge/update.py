@@ -248,10 +248,13 @@ async def _get(session, url: str, limit: int) -> bytes:
     async with session.get(url) as resp:
         if resp.status != 200:
             raise RuntimeError(f"{url}: HTTP {resp.status}")
-        data = await resp.content.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError(f"{url}: too large")
-    return data
+        # целиком, кусками: content.read(n) отдаёт только то, что уже пришло (первые ~10 КБ архива — «not a zip file»)
+        data = bytearray()
+        async for chunk in resp.content.iter_chunked(1 << 16):
+            data += chunk
+            if len(data) > limit:
+                raise RuntimeError(f"{url}: too large")
+    return bytes(data)
 
 
 async def fetch(site: str, session, build: str, source: str) -> tuple[list[tuple[str, bytes]], dict | None]:

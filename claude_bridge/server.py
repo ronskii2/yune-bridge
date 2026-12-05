@@ -495,7 +495,11 @@ def make_app(bridge: Bridge) -> web.Application:
                 from .sessions import bg_list
                 # review — идущая облачная проверка: её итог тоже ещё впереди (поручения ждут его, agent_machines)
                 return _json({"ok": True, "items": await bg_list(session.client) if session.client else [],
+                              "agents": session.agents_public() if hasattr(session, "agents_public") else [],
                               "review": session.public()["review"]})
+            elif name == "bgstop" and body.get("task"):     # задача агента (субагент, фоновый агент)
+                if not hasattr(session, "stop_agent") or not await session.stop_agent(str(body["task"])):
+                    return _error("no such background agent in this session")
             elif name == "bgstop":
                 from .sessions import bg_kill
                 try:

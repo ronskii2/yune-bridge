@@ -493,12 +493,57 @@ class Session:
         self.shells: dict[str, dict] = {}       # «!» с сайта: идущие команды владельца (shid → процесс)
         self.shell_ctx: list[dict] = []         # их итоги — агенту вместе со следующим сообщением владельца
         self.review: dict | None = None         # идущая облачная проверка (ultrareview): {task, until, url}
+        self.agents: dict[str, dict] = {}       # идущие задачи агентов (Agent/Task: суб- и фоновые) — «В фоне»
 
     steer = True                            # сообщение посреди хода агент берёт на следующем шаге (у Codex — нет)
     access_notes = ACCESS_NOTE              # о режиме доступа — агенту (у Codex — про песочницу)
     access_modes = ACCESS                   # какие режимы показать на сайте (старые мосты поля не шлют — три прежних)
 
     # ── карточка и события ──────────────────────────────────────────────────
+
+    def _track_task(self, kind: str, data: dict) -> None:
+        """Задачи агентов процесса Claude (инструмент Agent/Task: субагенты и фоновые агенты) — для строки «В фоне» на
+        сайте. Фоновые команды Bash сюда не идут: их видно по процессам (bg_list) и там же их останавливают."""
+        tid = str(data.get("task_id") or "")
+        if not tid:
+            return
+        status = data.get("status") or (data.get("patch") or {}).get("status")
+        if kind == "task_started":
+            kind_of = str(data.get("task_type") or "")
+            if "agent" not in kind_of and kind_of != "local_workflow":
+                return
+            self.agents[tid] = {"id": tid, "title": " ".join(str(data.get("description") or "").split())[:300],
+                                "now": "", "tool": "", "tools": 0, "tokens": 0, "started": time.time()}
+            return
+        task = self.agents.get(tid)
+        if not task:
+            return
+        if status in ("completed", "failed", "stopped", "killed"):
+            self.agents.pop(tid, None)
+            return
+        if kind == "task_progress":
+            now = " ".join(str(data.get("description") or "").split())[:300]
+            if now and now != task["title"]:
+                task["now"] = now
+            task["tool"] = str(data.get("last_tool_name") or task["tool"])[:80]
+            usage = data.get("usage") or {}
+            task["tools"] = int(usage.get("tool_uses") or task["tools"])
+            task["tokens"] = int(usage.get("total_tokens") or task["tokens"])
+
+    def agents_public(self) -> list[dict]:
+        """Идущие задачи агентов — сайту: что делает, последний инструмент, сколько шагов, сколько идёт."""
+        if not self.client:
+            return []
+        now = time.time()
+        return [{**{k: v for k, v in a.items() if k != "started"}, "secs": int(now - a["started"])}
+                for a in self.agents.values()]
+
+    async def stop_agent(self, tid: str) -> bool:
+        """Остановить задачу агента (как TaskStop в Claude Code)."""
+        if not self.client or tid not in self.agents:
+            return False
+        await self.client.stop_task(tid)
+        return True
 
     def public(self) -> dict:
         r = self.row
@@ -797,6 +842,7 @@ class Session:
             return
         self.client = None
         self.reader = None
+        self.agents.clear()
         self._set_status("idle")
         self._live({"kind": "session", "session": self.public()})
         # Чтение кончилось — процесс claude гасим: иначе он жил дальше без нас, доделывал ход втёмную (сообщение,
@@ -872,7 +918,9 @@ class Session:
             elif msg.subtype == "compact_boundary":
                 self.compacted = True
                 self._event({"kind": "note", "code": "compacted", "text": "Context compacted"})   # text — старым сайтам
-            elif msg.subtype in ("task_notification", "task_updated") and self.review:
+            elif msg.subtype in ("task_started", "task_progress", "task_notification", "task_updated"):
+                self._track_task(msg.subtype, msg.data or {})
+            if msg.subtype in ("task_notification", "task_updated") and self.review:
                 data = msg.data or {}
                 status = data.get("status") or (data.get("patch") or {}).get("status")
                 if data.get("task_id") == self.review.get("task") and status in ("completed", "failed", "stopped", "killed"):

@@ -81,6 +81,8 @@ ACP = {
     "grok": {"name": "Grok", "bin": "grok", "args": ["agent", "stdio"], "login": "grok"},
     "kiro": {"name": "Kiro", "bin": "kiro-cli", "args": ["acp", "--agent-engine=v3"], "login": "kiro-cli login"},
     "goose": {"name": "goose", "bin": "goose", "args": ["acp"], "login": "goose configure"},
+    # Hermes Agent (Nous Research): `hermes acp`; установщик кладёт CLI в ~/.local/bin (05.12.2026, не в реестре ACP)
+    "hermes": {"name": "Hermes", "bin": "hermes", "args": ["acp"], "login": "hermes acp --setup", "paths": [".local/bin/hermes"]},
 }
 
 

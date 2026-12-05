@@ -315,11 +315,12 @@ class Tunnel:
             log.info("updating bridge %s → %s (%s)", update.BUILD or "—", build, source or "site")
             if source == "github":                # к GitHub — без заголовков и адреса сайта
                 async with aiohttp.ClientSession() as s:
-                    files = await update.fetch(self.cfg["site"], s, build, "github")
+                    files, release = await update.fetch(self.cfg["site"], s, build, "github")
             else:
                 async with aiohttp.ClientSession(connector=connector(self.cfg), headers=HEADERS) as s:
-                    files = await update.fetch(self.cfg["site"], s, build, "site")
+                    files, release = await update.fetch(self.cfg["site"], s, build, "site")
             await update.install(files)
+            update.remember(release)        # подписанный релиз: дальше — только номера не меньше (без отката)
             if source == "github":
                 update.pin("github")
             self.restart = True

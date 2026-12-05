@@ -111,6 +111,21 @@ GitHub the bridge pins this source (`~/.yune-bridge/update-source`) and ignores 
 suggest — so the site cannot ship code that is not published here. (Delete that file to go back to updates from the
 site.) A bridge running from a git checkout does not self-update at all.
 
+### Signed releases (post-quantum)
+
+Releases are also signed by the owner with **SLH-DSA-SHAKE-256s** (FIPS 205): a signature that rests only on the
+hash function, so it survives a break of elliptic curves or lattices. The secret key never touches a server — it is
+derived from a password kept offline and used only on the owner's own device (`sign_release.py`, plain Python, runs
+in a Mac terminal or in a-Shell on a phone). Each release carries `release.txt` (build, full SHA-256 of the content,
+a release number) and `release.sig`. Once `RELEASE_KEYS` in `claude_bridge/update.py` is set, a bridge installs an
+update only if the signature is valid, the signed content is exactly the archive, and the release number is not lower
+than the installed one (no rollback to an old signed release; state in `~/.yune-bridge/release-seq`). So neither the
+site nor this GitHub account alone can push code to bridges. Check a release yourself:
+
+```
+python3 sign_release.py verify <build> --key <public key from RELEASE_KEYS>
+```
+
 The installer script itself is served by Yune at `/connect/install`; if you want to trust only this repository, run
 it from `raw.githubusercontent.com` as shown above.
 

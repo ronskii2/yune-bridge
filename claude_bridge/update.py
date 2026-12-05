@@ -42,17 +42,27 @@ APP = os.path.dirname(PKG)
 NAME = "claude_bridge"
 # модули моста — всё, что входит в сборку; новый модуль — сюда (иначе его не будет ни в архиве, ни в репозитории)
 PACKAGE = ("__init__.py", "acp.py", "acp_session.py", "agents.py", "awake.py", "codex_session.py", "context.py",
-           "envfile.py", "extension.py", "limits.py", "mcp_stdio.py", "outside.py", "pi_session.py", "projects.py", "registry.py", "remote.py", "rewind.py", "rules.py", "security.py", "server.py", "sessions.py", "update.py",
-           "yune_plugin.py")
+           "envfile.py", "extension.py", "limits.py", "mcp_stdio.py", "outside.py", "pi_session.py", "projects.py", "registry.py", "remote.py", "rewind.py", "rules.py", "security.py", "server.py", "sessions.py", "slhdsa.py",
+           "update.py", "yune_plugin.py")
 REQUIREMENTS = "requirements.txt"
 REPO = "ronskii2/yune-bridge"
 RELEASE_URL = "https://github.com/" + REPO + "/releases/download/{build}/yune-bridge.zip"
+ASSET_URL = "https://github.com/" + REPO + "/releases/download/{build}/{name}"
+# Release signing key(s): SLH-DSA-SHAKE-256s public keys (hex, 64 bytes). The secret key never touches the server —
+# it is derived from a password kept offline by the owner (sign_release.py). Empty — signatures are not required yet.
+# Rotation: add the new key here in a release signed with the old one, then drop the old one.
+RELEASE_KEYS: tuple[str, ...] = (
+    "c88a928ec1fef03d4ccbc9ad4e2dc6f30d965255934008cedc2ac07fd49678126670d8d0545e68ea919255252aa64be6742dd435ddc9f8a10777e1adaf60fe16",   # owner, 05.12.2026 (Bitwarden: Yune bridge release key)
+)
+RELEASE_CTX = b"yune-bridge/release/v1"
+MANIFEST_RE = re.compile(rb"\Ayune-bridge release v1\nbuild ([0-9a-f]{12})\ncontent ([0-9a-f]{64})\nseq ([0-9]{1,15})\n\Z")
 BUILD_RE = re.compile(r"^[0-9a-f]{12}$")
 CAPS = ["update", "github"]
 IDLE_CHECK_SEC = 30
 PIP_TIMEOUT_SEC = 900
 DATA = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
 PIN = os.path.join(DATA, "update-source")
+SEQ = os.path.join(DATA, "release-seq")          # last installed signed release: "<seq> <build>" (anti-rollback)
 
 
 def _read(path: str) -> str:
@@ -86,12 +96,81 @@ def bundle(root: str | None = None) -> list[tuple[str, bytes]]:
     return files
 
 
-def build_of(files: list[tuple[str, bytes]]) -> str:
-    """sha256 по парам (имя в архиве, sha256 содержимого) в порядке имён — первые 12 знаков."""
+def content_of(files: list[tuple[str, bytes]]) -> str:
+    """sha256 по парам (имя в архиве, sha256 содержимого) в порядке имён — полный (его подписывает владелец)."""
     h = hashlib.sha256()
     for name, data in sorted(files):
         h.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
-    return h.hexdigest()[:12]
+    return h.hexdigest()
+
+
+def build_of(files: list[tuple[str, bytes]]) -> str:
+    """Сборка — первые 12 знаков content_of (имя релиза; для подписи мало — подписывается полный хеш)."""
+    return content_of(files)[:12]
+
+
+# ── подпись релиза: манифест (сборка, полный хеш, номер) + SLH-DSA владельца ───────────────────────────────────
+
+def manifest(files: list[tuple[str, bytes]], seq: int) -> bytes:
+    """Текст, который подписывает владелец. seq растёт с каждым релизом — мост не откатится на старый подписанный."""
+    return (f"yune-bridge release v1\nbuild {build_of(files)}\ncontent {content_of(files)}\nseq {seq}\n").encode()
+
+
+def parse_manifest(text: bytes) -> dict:
+    m = MANIFEST_RE.match(text)
+    if not m:
+        raise RuntimeError("release manifest: bad format")
+    return {"build": m.group(1).decode(), "content": m.group(2).decode(), "seq": int(m.group(3))}
+
+
+def signed_by(text: bytes, sig: bytes, keys: tuple[str, ...] | None = None) -> bool:
+    """Подпись манифеста сделана одним из ключей релизов (RELEASE_KEYS)."""
+    slhdsa = _slhdsa()
+    return any(slhdsa.verify(text, sig, bytes.fromhex(k), RELEASE_CTX) for k in (RELEASE_KEYS if keys is None else keys))
+
+
+def _slhdsa():
+    """slhdsa рядом с этим файлом: и как claude_bridge.slhdsa, и когда update.py загружен по пути (export.py)."""
+    if __package__:
+        from . import slhdsa
+        return slhdsa
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_slhdsa", os.path.join(PKG, "slhdsa.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def installed_seq() -> tuple[int, str]:
+    raw = _read(SEQ).split()
+    try:
+        return int(raw[0]), (raw[1] if len(raw) > 1 else "")
+    except (IndexError, ValueError):
+        return 0, ""
+
+
+def check_release(files: list[tuple[str, bytes]], text: bytes, sig: bytes) -> dict:
+    """Подпись владельца на ровно этих файлах и не откат: номер больше установленного (тот же номер — только та же
+    сборка). Не сошлось — исключение."""
+    if not signed_by(text, sig):
+        raise RuntimeError("release signature: invalid or not by the release key")
+    rel = parse_manifest(text)
+    if rel["content"] != content_of(files) or rel["build"] != build_of(files):
+        raise RuntimeError("release signature: signed content differs from the archive")
+    seq, build = installed_seq()
+    if rel["seq"] < seq or (rel["seq"] == seq and rel["build"] != build):
+        raise RuntimeError(f"release {rel['build']} #{rel['seq']} is older than installed #{seq} — rollback refused")
+    return rel
+
+
+def remember(rel: dict | None) -> None:
+    """После установки: номер подписанного релиза — дальше мост не возьмёт релиз старше."""
+    if rel:
+        os.makedirs(DATA, exist_ok=True)
+        tmp = SEQ + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{rel['seq']} {rel['build']}\n")
+        os.replace(tmp, SEQ)
 
 
 def archive(files: list[tuple[str, bytes]], build: str) -> bytes:
@@ -165,20 +244,36 @@ async def wait_idle(bridge) -> None:
         await asyncio.sleep(IDLE_CHECK_SEC)
 
 
-async def fetch(site: str, session, build: str, source: str) -> list[tuple[str, bytes]]:
-    """Скачать архив сборки build и проверить его. source "github" — релиз открытого репозитория (session — без
-    заголовков сайта), иначе — сайт. Хеш содержимого должен совпасть и с build.txt, и с build."""
-    if not BUILD_RE.match(build):
-        raise RuntimeError(f"bad build {build[:40]!r}")
-    url = RELEASE_URL.format(build=build) if source == "github" else site.rstrip("/") + "/connect/bridge.zip"
+async def _get(session, url: str, limit: int) -> bytes:
     async with session.get(url) as resp:
         if resp.status != 200:
             raise RuntimeError(f"{url}: HTTP {resp.status}")
-        data = await resp.read()
-    actual, files = unpack(data)
+        data = await resp.content.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError(f"{url}: too large")
+    return data
+
+
+async def fetch(site: str, session, build: str, source: str) -> tuple[list[tuple[str, bytes]], dict | None]:
+    """Скачать архив сборки build и проверить его. source "github" — релиз открытого репозитория (session — без
+    заголовков сайта), иначе — сайт. Хеш содержимого должен совпасть и с build.txt, и с build. Есть ключ релизов
+    (RELEASE_KEYS) — ещё и подпись владельца (release.txt + release.sig рядом с архивом) и запрет отката.
+    Возвращает (файлы, подписанный релиз | None) — релиз передать в remember() после установки."""
+    if not BUILD_RE.match(build):
+        raise RuntimeError(f"bad build {build[:40]!r}")
+    if source == "github":
+        url, asset = RELEASE_URL.format(build=build), lambda name: ASSET_URL.format(build=build, name=name)
+    else:
+        base = site.rstrip("/")
+        url, asset = base + "/connect/bridge.zip", lambda name: f"{base}/connect/bridge-release/{build}/{name}"
+    actual, files = unpack(await _get(session, url, 64 << 20))
     if actual != build:
         raise RuntimeError(f"{source or 'site'}: archive build {actual} != {build}")
-    return files
+    if not RELEASE_KEYS:
+        return files, None
+    text = await _get(session, asset("release.txt"), 4096)
+    sig = await _get(session, asset("release.sig"), 64 << 10)
+    return files, check_release(files, text, sig)
 
 
 async def install(files: list[tuple[str, bytes]]) -> None:

@@ -189,9 +189,15 @@ def bw_unlock(cli: str) -> str:
             sys.exit("Bitwarden login failed")
     pw = getpass.getpass("Bitwarden master password: ")
     try:
-        return bw(cli, "unlock", "--passwordenv", "YUNE_SIGNER_BW", "--raw", env={"YUNE_SIGNER_BW": pw})
+        # through a pipe (stdin): not in the environment, not in `ps`, never on disk
+        return bw(cli, "unlock", "--passwordfile", "/dev/stdin", "--raw", stdin=pw + "\n")
     except RuntimeError as e:
-        sys.exit(f"Bitwarden unlock failed: {e}")
+        if "password" in str(e).lower() and "invalid" in str(e).lower():
+            sys.exit("Wrong Bitwarden master password.")
+        try:                                    # a CLI that cannot read the pipe — the documented env variable
+            return bw(cli, "unlock", "--passwordenv", "YUNE_SIGNER_BW", "--raw", env={"YUNE_SIGNER_BW": pw})
+        except RuntimeError as e2:
+            sys.exit(f"Bitwarden unlock failed: {e2}")
     finally:
         del pw
 

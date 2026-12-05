@@ -7,13 +7,13 @@ password that lives in your Bitwarden vault (item "Yune bridge release key").
 Mac (or Linux) — everything through the Bitwarden CLI, you type only your Bitwarden master password:
   python3 yune-sign.py setup             once: installs itself and the Bitwarden CLI into ~/.yune-signer, creates
                                          the key password in your vault, prints the public key (copied to clipboard)
-  python3 ~/.yune-signer/yune-sign.py sign BUILD
-                                         check release BUILD on GitHub and sign it; the signature goes to the site
-                                         (only a valid signature is accepted there) and is saved next to you
+  python3 ~/.yune-signer/yune-sign.py sign
+                                         find the newest unsigned release on GitHub, check it and sign it; the
+                                         signature goes to the site (only a valid signature is accepted there)
 
 Phone (a-Shell) or any device without the CLI — paste the password from your password manager yourself:
   python3 sign_release.py key            print the public key for a password
-  python3 sign_release.py sign BUILD --manual
+  python3 sign.py sign                   (the same; asks you to paste the password)
 
 Anyone:
   python3 sign_release.py verify BUILD   check the signature of a published release
@@ -287,7 +287,7 @@ def cmd_setup(_args) -> None:
     sk, pk = derive(pw)
     del pw, sk
     show_public(pk)
-    print(f"\nTo sign a release later:\n  python3 {home_copy} sign <build>")
+    print(f"\nTo sign a release later:\n  python3 {home_copy} sign")
 
 
 def cmd_key(_args) -> None:
@@ -299,8 +299,25 @@ def cmd_key(_args) -> None:
     show_public(pk)
 
 
+def unsigned_release() -> str | None:
+    """The newest published release that has an archive and a manifest but no signature yet."""
+    rels = json.loads(get(f"https://api.github.com/repos/{REPO}/releases?per_page=10",
+                          {"Accept": "application/vnd.github+json"}))
+    for r in rels:
+        names = {a["name"] for a in r.get("assets", [])}
+        if r.get("draft") or not {"yune-bridge.zip", "release.txt"} <= names:
+            continue
+        return None if "release.sig" in names else r["tag_name"]
+    return None
+
+
 def cmd_sign(args) -> None:
     build = args.build
+    if not build:
+        build = unsigned_release()
+        if not build:
+            print("Nothing to sign: the latest release is already signed.")
+            return
     if not re.fullmatch(r"[0-9a-f]{12}", build):
         sys.exit("BUILD is 12 hex characters")
     print(f"downloading release {build} from github.com/{REPO} …", flush=True)
@@ -362,7 +379,7 @@ def main() -> None:
     sub.add_parser("setup", help="Mac/Linux: Bitwarden CLI + key password in your vault + public key")
     sub.add_parser("key", help="print the public key for a password you paste")
     s = sub.add_parser("sign", help="check and sign release BUILD")
-    s.add_argument("build")
+    s.add_argument("build", nargs="?", help="default: the newest release that is not signed yet")
     s.add_argument("--manual", action="store_true", help="paste the password instead of reading it from Bitwarden")
     s.add_argument("--site", default=SITE, help=f"where to send the signature ({SITE})")
     s.add_argument("--no-upload", action="store_true", help="only save the signature file")

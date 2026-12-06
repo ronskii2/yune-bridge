@@ -1,0 +1,714 @@
+"""Direct local file, search, git, skill discovery, and shell tools for the bridge.
+
+Exposed as HTTP endpoints (/fs/*) so a remote AI agent can inspect code, edit files,
+run tests/linters, read user instructions/skills (CLAUDE.md, AGENTS.md, SKILL.md),
+and transfer files on the connected machine without requiring an external CLI harness.
+"""
+from __future__ import annotations
+
+import asyncio
+import codecs
+import difflib
+import fnmatch
+import glob as globlib
+import mimetypes
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+from . import projects
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", "dist", "build", "out", "target", "vendor", "coverage", ".next", ".nuxt",
+    ".cache", "Pods", "DerivedData", "site-packages", "Library", "AppData", ".Trash",
+})
+READ_MAX_BYTES = 32 * 1024
+DIFF_MAX_BYTES = 8 * 1024
+GREP_MAX_BYTES = 24 * 1024
+EXEC_MAX_BYTES = 24 * 1024
+GIT_MAX_BYTES = 24 * 1024
+TRANSFER_MAX_BYTES = 25 * 1024 * 1024
+GLOB_MAX_WALK = 40_000
+GREP_MAX_FILE = 1024 * 1024
+EXEC_DEFAULT_TIMEOUT = 60
+EXEC_MAX_TIMEOUT = 300
+INSTRUCTIONS_TOTAL_MAX = 16 * 1024
+
+# Sensitive credential locations blocked from blind file-tool access
+_SENSITIVE_PARTS = (
+    os.sep + ".ssh" + os.sep + "id_",
+    os.sep + ".gnupg" + os.sep,
+    os.sep + ".aws" + os.sep + "credentials",
+)
+
+INSTRUCTION_NAMES = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    ".cursorrules",
+    os.path.join(".claude", "CLAUDE.md"),
+    os.path.join(".github", "copilot-instructions.md"),
+)
+
+
+class ToolPathError(ValueError):
+    """Invalid, missing, or disallowed path."""
+
+
+def _under(path: str, base: str) -> bool:
+    base_clean = base.rstrip(os.sep) or os.sep
+    if base_clean == os.sep:
+        return path.startswith(os.sep)
+    return path == base_clean or path.startswith(base_clean + os.sep)
+
+
+def _clip(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    head = limit * 2 // 3
+    tail = limit - head
+    dropped = len(text) - limit
+    return f"{text[:head]}\n\n...[{dropped} chars omitted]...\n\n{text[-tail:]}", True
+
+
+def _short(path: str, root: str) -> str:
+    try:
+        if _under(path, root):
+            rel = os.path.relpath(path, root)
+            return "." if rel == "." else rel
+    except ValueError:
+        pass
+    if _under(path, HOME):
+        return "~" + path[len(HOME):]
+    return path
+
+
+def resolve_project(project: str | None) -> tuple[str, bool]:
+    """Return (realpath, whole_machine) for a project id/path."""
+    key = (project or "").strip()
+    if not key or key == "server":
+        card = projects.home_card()
+        return os.path.realpath(card["path"]), True
+    card = projects.resolve(key)
+    if not card:
+        raise ToolPathError(f"unknown project: {key}")
+    real = os.path.realpath(card["path"])
+    if not os.path.isdir(real):
+        raise ToolPathError(f"project directory does not exist: {real}")
+    return real, card.get("id") == "server"
+
+
+def _allowed_bases(root: str, whole_machine: bool) -> list[str]:
+    bases = [root]
+    if whole_machine:
+        if HOME not in bases:
+            bases.append(HOME)
+        for tmp in ("/tmp", tempfile.gettempdir()):
+            if os.path.exists(tmp):
+                rt = os.path.realpath(tmp)
+                if rt not in bases:
+                    bases.append(rt)
+    return bases
+
+
+def _check_sensitive(real: str) -> None:
+    for part in _SENSITIVE_PARTS:
+        if part in real:
+            raise ToolPathError("access to sensitive credential file is blocked")
+
+
+_SKILL_READ_BASES = tuple(os.path.realpath(p) for p in (
+    os.path.join(HOME, ".claude", "skills"),
+    os.path.join(HOME, ".agents", "skills"),
+    os.path.join(HOME, ".gemini", "skills"),
+    os.path.join(HOME, ".codex", "skills"),
+    os.path.join(HOME, ".yune-bridge", "skills"),
+))
+_GLOBAL_RULE_FILES = frozenset(os.path.realpath(p) for p in (
+    os.path.join(HOME, ".claude", "CLAUDE.md"),
+    os.path.join(HOME, ".codex", "AGENTS.md"),
+    os.path.join(HOME, ".gemini", "GEMINI.md"),
+    os.path.join(HOME, ".yune-bridge", "AGENTS.md"),
+))
+
+
+def _is_readable_skill_or_rule(real: str) -> bool:
+    if real in _GLOBAL_RULE_FILES:
+        return True
+    return any(_under(real, base) for base in _SKILL_READ_BASES)
+
+
+def resolve_path(root: str, raw: str, *, whole_machine: bool = False, allow_missing: bool = False,
+                 allow_skills: bool = False) -> str:
+    """Resolve raw path safely inside allowed project root (or HOME when whole_machine=True)."""
+    text = (raw or "").strip()
+    if not text or len(text) > 4096 or "\0" in text:
+        raise ToolPathError("invalid or empty path")
+    expanded = os.path.expanduser(text)
+    candidate = expanded if os.path.isabs(expanded) else os.path.join(root, expanded)
+    real = os.path.realpath(candidate)
+    bases = _allowed_bases(root, whole_machine)
+    in_base = any(_under(real, base) for base in bases)
+    if not in_base and not (allow_skills and _is_readable_skill_or_rule(real)):
+        raise ToolPathError("path is outside allowed project directory")
+    _check_sensitive(real)
+    if not allow_missing and not os.path.exists(real):
+        raise ToolPathError(f"path not found: {raw}")
+    return real
+
+
+def _is_binary(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(4096)
+        return b"\0" in chunk
+    except OSError:
+        return False
+
+
+def _atomic_write(path: str, data: bytes) -> None:
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    mode = None
+    if os.path.exists(path):
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = None
+    fd, tmp = tempfile.mkstemp(prefix=".yune-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ── file tools ────────────────────────────────────────────────────────────────────────────────────────────────
+
+def fs_read(project: str, path: str, offset: int = 1, limit: int = 250) -> dict:
+    root, whole = resolve_project(project)
+    real = resolve_path(root, path, whole_machine=whole, allow_skills=True)
+    if os.path.isdir(real):
+        entries = sorted(os.listdir(real))
+        shown = entries[:200]
+        lines = [e + ("/" if os.path.isdir(os.path.join(real, e)) else "") for e in shown]
+        return {"ok": True, "kind": "dir", "path": _short(real, root), "total": len(entries),
+                "truncated": len(entries) > len(shown), "entries": lines}
+    size = os.path.getsize(real)
+    mime = mimetypes.guess_type(real)[0] or "application/octet-stream"
+    if _is_binary(real):
+        return {"ok": True, "kind": "binary", "path": _short(real, root), "size": size, "mime": mime}
+    offset = max(1, int(offset or 1))
+    limit = max(1, min(1000, int(limit or 250)))
+    out_lines: list[str] = []
+    total_lines = 0
+    bytes_used = 0
+    truncated = False
+    shown_to = offset - 1
+    with open(real, "r", encoding="utf-8", errors="replace") as f:
+        for idx, line in enumerate(f, 1):
+            total_lines = idx
+            if idx < offset:
+                continue
+            if len(out_lines) >= limit:
+                truncated = True
+                continue
+            clean = line.rstrip("\r\n")
+            if len(clean) > 2000:
+                clean = clean[:2000] + "...[line clipped]"
+            formatted = f"{idx}: {clean}"
+            if bytes_used + len(formatted) + 1 > READ_MAX_BYTES and out_lines:
+                truncated = True
+                continue
+            out_lines.append(formatted)
+            bytes_used += len(formatted) + 1
+            shown_to = idx
+    return {
+        "ok": True, "kind": "text", "path": _short(real, root), "size": size,
+        "total_lines": total_lines, "from_line": offset, "to_line": shown_to,
+        "truncated": truncated, "content": "\n".join(out_lines),
+    }
+
+
+def fs_edit(project: str, path: str, old_string: str, new_string: str, replace_all: bool = False) -> dict:
+    root, whole = resolve_project(project)
+    real = resolve_path(root, path, whole_machine=whole)
+    if os.path.isdir(real):
+        raise ToolPathError("cannot edit a directory")
+    if not old_string:
+        raise ToolPathError("old_string must not be empty")
+    if old_string == new_string:
+        raise ToolPathError("old_string and new_string are identical")
+    if _is_binary(real):
+        raise ToolPathError("cannot edit binary file")
+    with open(real, "r", encoding="utf-8", errors="replace") as f:
+        before = f.read()
+    count = before.count(old_string)
+    if count == 0:
+        raise ToolPathError("old_string not found in file; read the file first and match exact text/indentation")
+    if count > 1 and not replace_all:
+        raise ToolPathError(f"old_string matched {count} times; provide more surrounding context or set replace_all=true")
+    after = before.replace(old_string, new_string) if replace_all else before.replace(old_string, new_string, 1)
+    _atomic_write(real, after.encode("utf-8"))
+    rel = _short(real, root)
+    diff_lines = list(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile=f"a/{rel}", tofile=f"b/{rel}", n=2,
+    ))
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    diff_text, _ = _clip("".join(diff_lines), DIFF_MAX_BYTES)
+    return {"ok": True, "path": rel, "replacements": count if replace_all else 1,
+            "added": added, "removed": removed, "diff": diff_text}
+
+
+def fs_write(project: str, path: str, content: str) -> dict:
+    root, whole = resolve_project(project)
+    real = resolve_path(root, path, whole_machine=whole, allow_missing=True)
+    if os.path.isdir(real):
+        raise ToolPathError("target path is a directory")
+    existed = os.path.isfile(real)
+    before = ""
+    if existed and os.path.getsize(real) <= 200_000 and not _is_binary(real):
+        try:
+            with open(real, "r", encoding="utf-8", errors="replace") as f:
+                before = f.read()
+        except OSError:
+            before = ""
+    raw = content.encode("utf-8")
+    _atomic_write(real, raw)
+    rel = _short(real, root)
+    diff_text = ""
+    if existed and before:
+        diff_lines = list(difflib.unified_diff(
+            before.splitlines(keepends=True), content.splitlines(keepends=True),
+            fromfile=f"a/{rel}", tofile=f"b/{rel}", n=2,
+        ))
+        diff_text, _ = _clip("".join(diff_lines), DIFF_MAX_BYTES)
+    return {"ok": True, "path": rel, "bytes": len(raw), "lines": content.count("\n") + (1 if content else 0),
+            "created": not existed, "diff": diff_text}
+
+
+def _match_glob(rel: str, name: str, pattern: str) -> bool:
+    pat = pattern.replace("\\", "/").lstrip("./")
+    rel_posix = rel.replace("\\", "/")
+    if "/" not in pat:
+        return fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(name.lower(), pat.lower())
+    if pat.startswith("**/"):
+        tail = pat[3:]
+        if fnmatch.fnmatch(rel_posix, tail) or fnmatch.fnmatch(name, tail):
+            return True
+    return fnmatch.fnmatch(rel_posix, pat)
+
+
+def fs_glob(project: str, pattern: str, path: str = "", limit: int = 100) -> dict:
+    root, whole = resolve_project(project)
+    base = resolve_path(root, path, whole_machine=whole) if (path or "").strip() else root
+    if not os.path.isdir(base):
+        raise ToolPathError("search path is not a directory")
+    pat = (pattern or "*").strip()
+    limit = max(1, min(300, int(limit or 100)))
+    matches: list[tuple[float, str]] = []
+    seen = 0
+    truncated = False
+    stack = [base]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > GLOB_MAX_WALK:
+                truncated = True
+                stack.clear()
+                break
+            name = entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if name in SKIP_DIRS:
+                        continue
+                    stack.append(entry.path)
+                    continue
+                rel = os.path.relpath(entry.path, root)
+                if _match_glob(rel, name, pat):
+                    try:
+                        mt = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        mt = 0.0
+                    matches.append((mt, rel))
+            except OSError:
+                continue
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    if len(matches) > limit:
+        truncated = True
+    files = [rel for _, rel in matches[:limit]]
+    return {"ok": True, "root": _short(base, root), "pattern": pat, "count": len(matches),
+            "truncated": truncated, "files": files}
+
+
+def fs_grep(project: str, pattern: str, path: str = "", glob_pat: str = "",
+            ignore_case: bool = False, context: int = 0, limit: int = 80) -> dict:
+    root, whole = resolve_project(project)
+    base = resolve_path(root, path, whole_machine=whole) if (path or "").strip() else root
+    pat = (pattern or "").strip()
+    if not pat:
+        raise ToolPathError("empty grep pattern")
+    limit = max(1, min(200, int(limit or 80)))
+    context = max(0, min(5, int(context or 0)))
+
+    rg = shutil.which("rg")
+    if rg:
+        argv = [rg, "--no-heading", "--line-number", "--color=never", "--max-filesize", "2M", "--max-count", "20"]
+        if ignore_case:
+            argv.append("-i")
+        if context:
+            argv += ["-C", str(context)]
+        if (glob_pat or "").strip():
+            argv += ["-g", glob_pat.strip()]
+        argv += ["--", pat, base]
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=15, cwd=root, errors="replace")
+            if res.returncode in (0, 1):
+                raw_lines = res.stdout.splitlines()
+                out_lines = []
+                prefix = root.rstrip(os.sep) + os.sep
+                for ln in raw_lines[:limit * (1 + context * 2)]:
+                    if ln.startswith(prefix):
+                        ln = ln[len(prefix):]
+                    out_lines.append(ln)
+                text, clipped = _clip("\n".join(out_lines), GREP_MAX_BYTES)
+                return {"ok": True, "engine": "rg", "matches": len(raw_lines),
+                        "truncated": clipped or len(raw_lines) > len(out_lines), "output": text}
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # Pure-Python fallback when ripgrep is not installed
+    flags = re.IGNORECASE if ignore_case else 0
+    try:
+        rx = re.compile(pat, flags)
+    except re.error as e:
+        raise ToolPathError(f"invalid regex: {e}") from None
+
+    out_lines: list[str] = []
+    hits = 0
+    truncated = False
+    targets: list[str] = []
+    if os.path.isfile(base):
+        targets.append(base)
+    else:
+        seen = 0
+        stack = [base]
+        while stack:
+            cur = stack.pop()
+            try:
+                entries = list(os.scandir(cur))
+            except OSError:
+                continue
+            for entry in entries:
+                seen += 1
+                if seen > GLOB_MAX_WALK:
+                    truncated = True
+                    stack.clear()
+                    break
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in SKIP_DIRS:
+                            stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        rel = os.path.relpath(entry.path, root)
+                        if glob_pat and not _match_glob(rel, entry.name, glob_pat):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_size <= GREP_MAX_FILE:
+                            targets.append(entry.path)
+                except OSError:
+                    continue
+
+    for fp in targets:
+        if hits >= limit:
+            truncated = True
+            break
+        if _is_binary(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        rel = _short(fp, root)
+        file_hits = 0
+        for i, line in enumerate(lines):
+            if rx.search(line):
+                hits += 1
+                file_hits += 1
+                lo = max(0, i - context)
+                hi = min(len(lines), i + context + 1)
+                for j in range(lo, hi):
+                    sep = ":" if j == i else "-"
+                    out_lines.append(f"{rel}{sep}{j + 1}{sep}{lines[j][:400]}")
+                if hits >= limit or file_hits >= 20:
+                    break
+    text, clipped = _clip("\n".join(out_lines), GREP_MAX_BYTES)
+    return {"ok": True, "engine": "python", "matches": hits, "truncated": truncated or clipped, "output": text}
+
+
+# ── read-only git inspection ──────────────────────────────────────────────────────────────────────────────────
+
+def fs_git(project: str, op: str, args: str = "") -> dict:
+    root, _ = resolve_project(project)
+    op = (op or "status").strip().lower()
+    extra: list[str] = []
+    if (args or "").strip():
+        try:
+            tokens = shlex.split(args.strip())
+        except ValueError as e:
+            raise ToolPathError(f"bad args: {e}") from None
+        # Allow safe read-only flags / paths / refs (block command options that execute external helpers)
+        for tok in tokens[:8]:
+            if tok.startswith(("--ext-diff", "--textconv", "-c", "--exec", "--upload-pack", "--receive-pack")):
+                raise ToolPathError(f"disallowed git flag: {tok}")
+            extra.append(tok)
+    if op == "status":
+        cmd = ["git", "-C", root, "status", "--short", "--branch", *extra]
+    elif op == "diff":
+        cmd = ["git", "-C", root, "diff", "--no-ext-diff", *extra]
+    elif op == "log":
+        cmd = ["git", "-C", root, "log", "-n", "20", "--oneline", "--decorate", *extra]
+    elif op == "branch":
+        cmd = ["git", "-C", root, "branch", "-a", "--sort=-committerdate", *extra]
+    else:
+        raise ToolPathError("op must be one of: status, diff, log, branch")
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, errors="replace")
+    except FileNotFoundError:
+        raise ToolPathError("git is not installed on this machine") from None
+    except subprocess.TimeoutExpired:
+        raise ToolPathError("git timed out") from None
+    raw = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
+    out, truncated = _clip(raw, GIT_MAX_BYTES)
+    return {"ok": res.returncode == 0, "code": res.returncode, "op": op, "truncated": truncated, "output": out}
+
+
+# ── user instructions & skills discovery (CLAUDE.md, AGENTS.md, SKILL.md) ────────────────────────────────────
+
+def _parse_skill_meta(path: str) -> tuple[str, str]:
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read(8192)
+    except OSError:
+        return os.path.basename(os.path.dirname(path)), ""
+    m = re.match(r"(?s)^---\s*\n(.*?)\n---", text)
+    head = m.group(1) if m else ""
+    name_m = re.search(r"(?m)^name:\s*(.+)$", head)
+    desc_m = re.search(r"(?ms)^description:\s*(.+?)(?=^\w[\w-]*:|\Z)", head)
+    name = (name_m.group(1).strip().strip("\"'") if name_m else os.path.basename(os.path.dirname(path)))
+    desc = " ".join((desc_m.group(1).strip().strip("\"'") if desc_m else "").split())[:260]
+    return name, desc
+
+
+def fs_skills(project: str) -> dict:
+    """Discover project/user instruction files (CLAUDE.md, AGENTS.md, ...) and SKILL.md catalogs."""
+    root, _ = resolve_project(project)
+    seen_inst: set[str] = set()
+    instructions: list[dict] = []
+    budget = INSTRUCTIONS_TOTAL_MAX
+
+    def add_inst(fp: str, scope: str) -> None:
+        nonlocal budget
+        real = os.path.realpath(fp)
+        if real in seen_inst or not os.path.isfile(real):
+            return
+        seen_inst.add(real)
+        try:
+            text = open(real, encoding="utf-8", errors="replace").read(200_000)
+        except OSError:
+            return
+        size = len(text)
+        preview = ""
+        if budget > 0:
+            take = min(size, budget, 6000)
+            preview = text[:take]
+            if take < size:
+                preview += f"\n...[truncated, {size} chars total — use machine_read for full file]"
+            budget -= take
+        instructions.append({"path": _short(real, root), "abs_path": real, "scope": scope,
+                             "size": size, "content": preview})
+
+    # Project + ancestor instruction files up to HOME
+    cur = root
+    chain: list[str] = []
+    while True:
+        chain.append(cur)
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur or not _under(cur, HOME):
+            break
+        cur = parent
+    for d in reversed(chain):
+        scope = "project" if d == root else "parent"
+        for name in INSTRUCTION_NAMES:
+            add_inst(os.path.join(d, name), scope)
+
+    # Global user instruction files
+    for global_fp in (
+        os.path.join(HOME, ".claude", "CLAUDE.md"),
+        os.path.join(HOME, ".codex", "AGENTS.md"),
+        os.path.join(HOME, ".gemini", "GEMINI.md"),
+        os.path.join(HOME, ".yune-bridge", "AGENTS.md"),
+    ):
+        add_inst(global_fp, "user")
+
+    # Skills: project-level first, then user-level across common harness directories
+    skill_globs = [
+        ("project", os.path.join(root, ".claude", "skills", "*", "SKILL.md")),
+        ("project", os.path.join(root, ".agents", "skills", "*", "SKILL.md")),
+        ("project", os.path.join(root, ".gemini", "skills", "*", "SKILL.md")),
+        ("project", os.path.join(root, "skills", "*", "SKILL.md")),
+        ("user", os.path.join(HOME, ".claude", "skills", "*", "SKILL.md")),
+        ("user", os.path.join(HOME, ".claude", "skills", "synced", "*", "*", "SKILL.md")),
+        ("user", os.path.join(HOME, ".agents", "skills", "*", "SKILL.md")),
+        ("user", os.path.join(HOME, ".gemini", "skills", "*", "SKILL.md")),
+        ("user", os.path.join(HOME, ".codex", "skills", "*", "SKILL.md")),
+        ("user", os.path.join(HOME, ".yune-bridge", "skills", "*", "SKILL.md")),
+    ]
+    seen_skills: set[str] = set()
+    skills: list[dict] = []
+    for scope, pattern in skill_globs:
+        for fp in sorted(globlib.glob(pattern)):
+            real = os.path.realpath(fp)
+            if real in seen_skills or not os.path.isfile(real):
+                continue
+            seen_skills.add(real)
+            name, desc = _parse_skill_meta(real)
+            skills.append({"name": name, "description": desc, "scope": scope,
+                           "path": _short(real, root), "abs_path": real})
+    return {"ok": True, "project": _short(root, root), "instructions": instructions, "skills": skills[:120]}
+
+
+# ── direct shell execution (no external agent process required) ──────────────────────────────────────────────
+
+def _shell_argv(cmd: str) -> list[str]:
+    if os.name == "nt":
+        return ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + cmd]
+    sh = os.environ.get("SHELL")
+    if not sh:
+        try:
+            import pwd
+            sh = pwd.getpwuid(os.getuid()).pw_shell
+        except Exception:  # noqa: BLE001
+            sh = None
+    return [sh or "/bin/sh", "-lc", cmd]
+
+
+def _kill_proc(proc: asyncio.subprocess.Process) -> None:
+    try:
+        if os.name == "nt":
+            proc.terminate()
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+async def fs_exec(project: str, cmd: str, timeout: int = EXEC_DEFAULT_TIMEOUT) -> dict:
+    root, _ = resolve_project(project)
+    cmd = (cmd or "").strip()
+    if not cmd:
+        raise ToolPathError("empty command")
+    if len(cmd) > 8000:
+        raise ToolPathError("command is too long (max 8000 chars)")
+    timeout = max(1, min(EXEC_MAX_TIMEOUT, int(timeout or EXEC_DEFAULT_TIMEOUT)))
+    t0 = time.monotonic()
+    kwargs: dict = {"cwd": root, "stdin": asyncio.subprocess.DEVNULL,
+                    "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.STDOUT}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = await asyncio.create_subprocess_exec(*_shell_argv(cmd), **kwargs)
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    chunks: list[str] = []
+    size = 0
+    timed_out = False
+
+    async def reader() -> None:
+        nonlocal size
+        assert proc.stdout is not None
+        while True:
+            buf = await proc.stdout.read(8192)
+            if not buf:
+                break
+            text = dec.decode(buf)
+            # Keep bounded memory (up to 4x EXEC_MAX_BYTES so head+tail clip keeps recent output)
+            chunks.append(text)
+            size += len(text)
+            while size > EXEC_MAX_BYTES * 4 and len(chunks) > 2:
+                dropped = chunks.pop(1)
+                size -= len(dropped)
+        tail = dec.decode(b"", final=True)
+        if tail:
+            chunks.append(tail)
+
+    try:
+        await asyncio.wait_for(asyncio.gather(reader(), proc.wait()), timeout=timeout)
+    except asyncio.TimeoutError:
+        timed_out = True
+        _kill_proc(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            try:
+                if os.name == "nt":
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    raw = "".join(chunks)
+    out, truncated = _clip(raw, EXEC_MAX_BYTES)
+    code = proc.returncode if not timed_out else -1
+    return {"ok": (code == 0 and not timed_out), "code": code, "timed_out": timed_out,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000), "truncated": truncated, "output": out}
+
+
+# ── file transfer ────────────────────────────────────────────────────────────────────────────────────────────
+
+def fs_get_file(project: str, path: str) -> tuple[bytes, str, str]:
+    root, whole = resolve_project(project)
+    real = resolve_path(root, path, whole_machine=whole)
+    if not os.path.isfile(real):
+        raise ToolPathError("target is not a file")
+    size = os.path.getsize(real)
+    if size > TRANSFER_MAX_BYTES:
+        raise ToolPathError(f"file is too large ({size} bytes, limit {TRANSFER_MAX_BYTES})")
+    with open(real, "rb") as f:
+        data = f.read()
+    mime = mimetypes.guess_type(real)[0] or "application/octet-stream"
+    return data, os.path.basename(real), mime
+
+
+def fs_put_file(project: str, path: str, data: bytes) -> dict:
+    root, whole = resolve_project(project)
+    if len(data) > TRANSFER_MAX_BYTES:
+        raise ToolPathError(f"file is too large ({len(data)} bytes, limit {TRANSFER_MAX_BYTES})")
+    real = resolve_path(root, path, whole_machine=whole, allow_missing=True)
+    if os.path.isdir(real):
+        raise ToolPathError("target path is a directory")
+    _atomic_write(real, data)
+    return {"ok": True, "path": _short(real, root), "bytes": len(data)}

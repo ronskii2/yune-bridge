@@ -59,7 +59,7 @@ import time
 
 from aiohttp import web
 
-from . import agents, context, extension, limits, projects, registry, security
+from . import agents, context, extension, limits, local_tools, projects, registry, security
 from .sessions import DATA, Bridge, BridgeError, append_prompt, device_note
 
 
@@ -624,8 +624,128 @@ def make_app(bridge: Bridge) -> web.Application:
     async def health(request):
         return _json({"ok": True, "live": sum(1 for s in bridge.sessions.values() if s.client)})
 
+    async def fs_read_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(
+                local_tools.fs_read, str(body.get("project") or ""), str(body.get("path") or ""),
+                int(body.get("offset") or 1), int(body.get("limit") or 250)))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_edit_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(
+                local_tools.fs_edit, str(body.get("project") or ""), str(body.get("path") or ""),
+                str(body.get("old_string") or ""), str(body.get("new_string") or ""), bool(body.get("replace_all"))))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_write_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(
+                local_tools.fs_write, str(body.get("project") or ""), str(body.get("path") or ""),
+                str(body.get("content") or "")))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_glob_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(
+                local_tools.fs_glob, str(body.get("project") or ""), str(body.get("pattern") or "*"),
+                str(body.get("path") or ""), int(body.get("limit") or 100)))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_grep_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(
+                local_tools.fs_grep, str(body.get("project") or ""), str(body.get("pattern") or ""),
+                str(body.get("path") or ""), str(body.get("glob") or ""),
+                bool(body.get("ignore_case")), int(body.get("context") or 0), int(body.get("limit") or 80)))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_git_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(
+                local_tools.fs_git, str(body.get("project") or ""), str(body.get("op") or "status"),
+                str(body.get("args") or "")))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_skills_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await asyncio.to_thread(local_tools.fs_skills, str(body.get("project") or "")))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_exec_ep(request):
+        body = await _body(request)
+        try:
+            return _json(await local_tools.fs_exec(
+                str(body.get("project") or ""), str(body.get("cmd") or ""),
+                int(body.get("timeout") or local_tools.EXEC_DEFAULT_TIMEOUT)))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
+    async def fs_file_ep(request):
+        body = await _body(request)
+        try:
+            data, name, mime = await asyncio.to_thread(
+                local_tools.fs_get_file, str(body.get("project") or ""), str(body.get("path") or ""))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+        from urllib.parse import quote
+        return web.Response(body=data, content_type=mime, headers={"X-File-Name": quote(name)})
+
+    async def fs_put_ep(request):
+        project = request.query.get("project") or ""
+        path = request.query.get("path") or ""
+        data = await request.read()
+        try:
+            return _json(await asyncio.to_thread(local_tools.fs_put_file, project, path, data))
+        except local_tools.ToolPathError as e:
+            return _error(str(e), 400)
+        except OSError as e:
+            return _error(str(e), 500)
+
     r.add_get("/health", health)
     r.add_get("/meta", meta)
+    r.add_post("/fs/read", fs_read_ep)
+    r.add_post("/fs/edit", fs_edit_ep)
+    r.add_post("/fs/write", fs_write_ep)
+    r.add_post("/fs/glob", fs_glob_ep)
+    r.add_post("/fs/grep", fs_grep_ep)
+    r.add_post("/fs/git", fs_git_ep)
+    r.add_post("/fs/skills", fs_skills_ep)
+    r.add_post("/fs/exec", fs_exec_ep)
+    r.add_post("/fs/file", fs_file_ep)
+    r.add_post("/fs/put", fs_put_ep)
     r.add_get("/agents", agent_list)
     r.add_post("/agents/{agent}/update", agent_update)
     r.add_get("/limits", limit_get)

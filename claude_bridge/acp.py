@@ -149,7 +149,9 @@ class AcpProc:
 
 def initialize_params() -> dict:
     return {"protocolVersion": PROTOCOL, "clientInfo": CLIENT_INFO,
-            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}}
+            # elicitation.form — вопросы и формы агента (elicitation/create) карточкой, как AskUserQuestion (acp_session)
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False,
+                                   "elicitation": {"form": {}}}}
 
 
 EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")

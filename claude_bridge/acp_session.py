@@ -13,10 +13,13 @@
 Доступ решает мост, а не агент: агент работает в своём обычном режиме и просит session/request_permission перед
 правками и командами — ответ по режиму сессии: full — разрешить; auto — правки сами, команды (execute, delete) — карточкой
 владельцу; ask — карточка на каждое изменяющее действие (как у Claude Code); read — отказ. Чтение и поиск — всегда сами.
-Вопрос с вариантами — свой инструмент агента (Antigravity: ask_question {questions: [{question, options: [str],
-is_multi_select}]}): в ACP он не ждёт ответа — агент пишет вопросы текстом и кончает ход. Мост рисует из вызова ту же
-карточку, что у AskUserQuestion Claude Code (событие question), текстовый пересказ вопросов в ленту не идёт; ответ с
-карточки уходит агенту следующим сообщением. Новое сообщение владельца мимо карточки её закрывает.
+Вопросы и формы агента — elicitation/create (ACP, форма: requestedSchema — свойства-вопросы, варианты enum / oneOf,
+мультивыбор — массив enum / anyOf): мост объявляет clientCapabilities.elicitation.form (acp.initialize_params), агент
+ждёт ответа, как Claude Code на AskUserQuestion, — та же карточка (событие question), ответ — action accept + content.
+Без объявления Antigravity (ask_question) писал вопросы текстом и кончал ход (06.12.2026). Агент, который вызвал свой
+инструмент-вопрос (ask_question / ask_user) и не прислал elicitation, — запасной путь: в конце хода карточка из
+аргументов вызова, текстовый пересказ вопросов в ленту не идёт, ответ уходит агенту следующим сообщением; новое
+сообщение владельца мимо карточки её закрывает.
 Сообщение посреди хода — как у Codex: «Отправить сейчас» прерывает ход (session/cancel) и начинает новый.
 MCP Yune — в session/new | session/load (mcpServers): напрямую по http, если агент умеет (mcpCapabilities.http),
 иначе через stdio-прокси mcp_stdio.py --proxy (так Yune MCP работает в Antigravity и других stdio-only ACP-агентах).
@@ -40,6 +43,7 @@ READ_KINDS = ("read", "search", "fetch", "think", "switch_mode")
 RISKY_KINDS = ("execute", "delete", "other")        # «Авто»: правки сами, это — карточкой владельцу
 ASK_TITLE_RE = re.compile(r"ask[_ ]?(?:user[_ ]?)?questions?|ask[_ ]user", re.I)   # ask_question (Antigravity), ask_user
 ASK_PROMPT = "My answers to your questions:\n{pairs}\n\nContinue with these answers."
+YES_NO = ("Yes", "No")
 LIMIT_WORDS = ("quota", "resource_exhausted", "rate limit", "usage limit", "exhausted your", "too many requests")
 QUOTA_MSG_RE = re.compile(
     r"^(?:[\s\u26a0\ufe0f\u26d4\U0001f6ab\u2757\u274c\u2716\u23f1\u23f3!]*)(?:\[(?:!|warning|error)\]\s*)?(?:(?:warning|error)\s*:\s*)?"
@@ -93,6 +97,8 @@ class AcpSession(Session):
         self.open_asks: dict[str, list] = {}     # вопросы агента (ask_question) без ответа: rid → вопросы карточки
         self.ask_echo = ""                       # первый вопрос хода: текст агента с ним — пересказ карточки
         self.asked: set[str] = set()             # id вызовов-вопросов: их обновления в ленту не идут
+        self.ask_calls: dict[str, list] = {}     # вызовы-вопросы хода, на которые не пришло elicitation
+        self.late: asyncio.Task | None = None    # текст агента после конца хода (фоновая задача разбудила) — в ленту
 
     @property
     def client(self):                    # «живой процесс» для карточки и sweep
@@ -298,8 +304,9 @@ class AcpSession(Session):
         await self._after_turn()
 
     async def _turn(self, text: str) -> None:
+        self._flush_text()                     # что агент дописал после прошлого хода — не теряем
         self.buf, self.seen, self.last_error, self.limit_seen_turn = "", set(), None, False
-        self.ask_echo = ""
+        self.ask_echo, self.ask_calls = "", {}
         if self.open_asks:                     # владелец написал мимо карточки — вопрос закрыт
             self.open_asks.clear()
             self._live({"kind": "session", "session": self.public()})
@@ -307,6 +314,13 @@ class AcpSession(Session):
         self.turn_started = time.monotonic()
         self._set_status("running")
         res = await self.proc.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]})
+        for tid, qs in self.ask_calls.items():            # вопрос инструментом без elicitation — карточка, ответ — ходом
+            self.open_asks[tid] = qs
+            self.ask_echo = self.ask_echo or qs[0]["question"]
+            self._event({"kind": "question", "rid": tid, "questions": _trim(qs)})
+        if self.ask_calls:
+            self.ask_calls = {}
+            self._live({"kind": "session", "session": self.public()})
         stripped = self.buf.strip()
         quota_text = bool(stripped and len(stripped) <= 400 and "\n\n" not in stripped and QUOTA_MSG_RE.search(stripped))
         if quota_text:
@@ -381,6 +395,12 @@ class AcpSession(Session):
 
     def _delta(self, chunk: str) -> None:
         self.buf += chunk
+        if not self.lock.locked():
+            # хода нет, а агент пишет (Antigravity: фоновая задача или подагент кончились и разбудили его) — текст в
+            # ленту, когда он замолчит; раньше он ждал в буфере и стирался следующим ходом
+            if self.late:
+                self.late.cancel()
+            self.late = asyncio.create_task(self._late_flush())
         self.live += chunk
         now = time.monotonic()
         if now - self.live_sent >= DELTA_EVERY_SEC:
@@ -391,6 +411,11 @@ class AcpSession(Session):
             else:
                 self._live({"kind": "delta", "add": self.live[self.live_at:], "at": self.live_at})
             self.live_at = len(self.live)
+
+    async def _late_flush(self) -> None:
+        await asyncio.sleep(3)
+        if not self.lock.locked():
+            self._flush_text()
 
     @staticmethod
     def _is_send_file(u: dict) -> bool:
@@ -420,16 +445,12 @@ class AcpSession(Session):
         tid = str(u.get("toolCallId") or "")
         if not tid or u.get("kind") == "think":
             return
-        if tid not in self.open_asks and tid not in self.asked:
+        if tid not in self.asked:
             qs = self._ask_questions(u)
-            if qs:
+            if qs:                                   # карточку нарисует elicitation, а нет его — конец хода
                 self.seen.add(tid)
                 self.asked.add(tid)
-                self._flush_text()
-                self.open_asks[tid] = qs
-                self.ask_echo = qs[0]["question"]
-                self._event({"kind": "question", "rid": tid, "questions": _trim(qs)})
-                self._live({"kind": "session", "session": self.public()})
+                self.ask_calls[tid] = qs
                 return
         if tid in self.asked:
             return
@@ -455,6 +476,8 @@ class AcpSession(Session):
     async def _request(self, method: str, params: dict) -> dict:
         if method == "session/request_permission":
             return await self._permission(params)
+        if method == "elicitation/create":
+            return await self._elicit(params)
         raise acp.AcpError(-32601, f"method not supported: {method}")
 
     async def _permission(self, params: dict) -> dict:
@@ -496,6 +519,70 @@ class AcpSession(Session):
         if said:
             self.said.append(said)
         return pick("reject_once", "reject_always")
+
+    async def _elicit(self, params: dict) -> dict:
+        """Вопрос или форма агента (elicitation/create, режим form) → карточка вопросов; ответ — content по схеме."""
+        if params.get("mode") != "form" or not isinstance(params.get("requestedSchema"), dict):
+            raise acp.AcpError(-32602, "only form elicitation is supported")
+        props = params["requestedSchema"].get("properties") or {}
+        message = str(params.get("message") or "").strip()
+        fields = []                                       # (ключ, вопрос карточки, {подпись: значение}, тип)
+        for key, p in props.items():
+            if not isinstance(p, dict):
+                continue
+            items = p.get("items") if isinstance(p.get("items"), dict) else {}
+            multi = p.get("type") == "array"
+            src = items if multi else p
+            choices = {}
+            for o in src.get("oneOf") or src.get("anyOf") or []:
+                if isinstance(o, dict) and "const" in o:
+                    choices[str(o.get("title") or o["const"])] = (o["const"], str(o.get("description") or ""))
+            for v in src.get("enum") or []:
+                choices.setdefault(str(v), (v, ""))
+            if p.get("type") == "boolean":
+                choices = {YES_NO[0]: (True, ""), YES_NO[1]: (False, "")}
+            title = str(p.get("title") or "").strip()
+            desc = str(p.get("description") or "").strip()
+            question = "\n".join(x for x in (title, desc if desc != title else "") if x) or (
+                message if len(props) == 1 else key)
+            fields.append((key, question, choices, p.get("type"), multi))
+        if not fields:
+            raise acp.AcpError(-32602, "empty form")
+        qs = [{"question": q, "multiSelect": multi,
+               "options": [{"label": label, "description": d} for label, (_v, d) in choices.items()]}
+              for _k, q, choices, _t, multi in fields]
+        if message and len(fields) > 1:
+            qs[0]["header"] = message[:80]
+        tid = str(params.get("toolCallId") or "")
+        known = self.ask_calls.pop(tid, None) if tid else None
+        if known is None and self.ask_calls and len(self.ask_calls) == 1:
+            self.ask_calls.clear()                       # elicitation без toolCallId — к единственному вызову-вопросу
+        rid = (tid if tid and tid not in self.pending else "") or uuid.uuid4().hex[:12]
+        self._flush_text()
+        self._event({"kind": "question", "rid": rid, "questions": _trim(qs)})
+        answers = await self._wait(rid, "question")
+        if answers is None:
+            return {"action": "cancel"}
+        answers = sessions.match_answers(qs, answers)
+        self._event({"kind": "answer", "rid": rid, "answers": answers})
+        content = {}
+        for key, question, choices, kind, multi in fields:
+            said = str(answers.get(question) or "").strip()
+            if not said:
+                continue
+            if multi:
+                parts = [x.strip() for x in said.split(", ")] if choices else [said]
+                content[key] = [choices[x][0] if x in choices else x for x in parts if x]
+            elif said in choices:
+                content[key] = choices[said][0]
+            elif kind in ("number", "integer"):
+                try:
+                    content[key] = int(said) if kind == "integer" else float(said)
+                except ValueError:
+                    content[key] = said
+            else:
+                content[key] = said
+        return {"action": "accept", "content": content}
 
     # ── управление ───────────────────────────────────────────────────────────────────────────────────────────
 

@@ -13,6 +13,10 @@
 Доступ решает мост, а не агент: агент работает в своём обычном режиме и просит session/request_permission перед
 правками и командами — ответ по режиму сессии: full — разрешить; auto — правки сами, команды (execute, delete) — карточкой
 владельцу; ask — карточка на каждое изменяющее действие (как у Claude Code); read — отказ. Чтение и поиск — всегда сами.
+Вопрос с вариантами — свой инструмент агента (Antigravity: ask_question {questions: [{question, options: [str],
+is_multi_select}]}): в ACP он не ждёт ответа — агент пишет вопросы текстом и кончает ход. Мост рисует из вызова ту же
+карточку, что у AskUserQuestion Claude Code (событие question), текстовый пересказ вопросов в ленту не идёт; ответ с
+карточки уходит агенту следующим сообщением. Новое сообщение владельца мимо карточки её закрывает.
 Сообщение посреди хода — как у Codex: «Отправить сейчас» прерывает ход (session/cancel) и начинает новый.
 MCP Yune — в session/new | session/load (mcpServers): напрямую по http, если агент умеет (mcpCapabilities.http),
 иначе через stdio-прокси mcp_stdio.py --proxy (так Yune MCP работает в Antigravity и других stdio-only ACP-агентах).
@@ -34,6 +38,8 @@ KIND_NAMES = {"read": "Read", "edit": "Edit", "delete": "Delete", "move": "Edit"
               "fetch": "WebFetch", "switch_mode": "ExitPlanMode"}
 READ_KINDS = ("read", "search", "fetch", "think", "switch_mode")
 RISKY_KINDS = ("execute", "delete", "other")        # «Авто»: правки сами, это — карточкой владельцу
+ASK_TITLE_RE = re.compile(r"ask[_ ]?(?:user[_ ]?)?questions?|ask[_ ]user", re.I)   # ask_question (Antigravity), ask_user
+ASK_PROMPT = "My answers to your questions:\n{pairs}\n\nContinue with these answers."
 LIMIT_WORDS = ("quota", "resource_exhausted", "rate limit", "usage limit", "exhausted your", "too many requests")
 QUOTA_MSG_RE = re.compile(
     r"^(?:[\s\u26a0\ufe0f\u26d4\U0001f6ab\u2757\u274c\u2716\u23f1\u23f3!]*)(?:\[(?:!|warning|error)\]\s*)?(?:(?:warning|error)\s*:\s*)?"
@@ -84,6 +90,9 @@ class AcpSession(Session):
         self.last_error: str | None = None
         self.limit_seen_turn = False
         self.said: list[str] = []                # что владелец написал, запретив действие, — агенту следующим ходом
+        self.open_asks: dict[str, list] = {}     # вопросы агента (ask_question) без ответа: rid → вопросы карточки
+        self.ask_echo = ""                       # первый вопрос хода: текст агента с ним — пересказ карточки
+        self.asked: set[str] = set()             # id вызовов-вопросов: их обновления в ленту не идут
 
     @property
     def client(self):                    # «живой процесс» для карточки и sweep
@@ -92,6 +101,59 @@ class AcpSession(Session):
     @client.setter
     def client(self, value):
         pass
+
+    def public(self) -> dict:
+        data = super().public()
+        data["pending"] = data["pending"] + [{"rid": rid, "kind": "question"} for rid in self.open_asks]
+        return data
+
+    def resolve(self, rid: str, kind: str, value) -> None:
+        if kind == "question" and rid in self.open_asks:
+            qs = self.open_asks.pop(rid)
+            answers = sessions.match_answers(qs, value or {})
+            self._event({"kind": "answer", "rid": rid, "answers": answers})
+            pairs = "\n".join(f"- {q}\n  → {a}" for q, a in answers.items())
+            asyncio.create_task(self._answer(ASK_PROMPT.format(pairs=pairs)))
+            return
+        super().resolve(rid, kind, value)
+
+    async def _answer(self, text: str) -> None:
+        """Ответ с карточки — агенту новым ходом, вместе с отложенными сообщениями (их — в ленту, как обычно)."""
+        items = [q for q in self.outbox if not q.get("hold")]
+        if items:
+            await self._flush(items, lead=text)
+            return
+        if self.status == "idle":
+            self.turn_failed = self.stopped = self.close_after_turn = False
+        self._live({"kind": "session", "session": self.public()})
+        await self._submit(self._with_intro(text) + self._access_note(), [])
+
+    @staticmethod
+    def _ask_questions(u: dict) -> list | None:
+        """Вызов инструмента-вопроса агента → вопросы в виде AskUserQuestion (question, options [{label, description}],
+        multiSelect); не вопрос — None."""
+        raw = u.get("rawInput") if isinstance(u.get("rawInput"), dict) else {}
+        qs = raw.get("questions")
+        if not (isinstance(qs, list) and qs and ASK_TITLE_RE.search(str(u.get("title") or ""))):
+            return None
+        out = []
+        for q in qs:
+            if not isinstance(q, dict) or not str(q.get("question") or "").strip():
+                continue
+            opts = []
+            for o in q.get("options") or []:
+                if isinstance(o, dict):
+                    label = str(o.get("label") or o.get("title") or o.get("value") or "").strip()
+                    if label:
+                        opts.append({"label": label, "description": str(o.get("description") or "")})
+                elif str(o).strip():
+                    opts.append({"label": str(o).strip(), "description": ""})
+            item = {"question": str(q["question"]).strip(), "options": opts,
+                    "multiSelect": bool(q.get("is_multi_select") or q.get("multiSelect") or q.get("multi_select"))}
+            if q.get("header"):
+                item["header"] = str(q["header"])
+            out.append(item)
+        return out or None
 
     # ── процесс и сессия агента ──────────────────────────────────────────────────────────────────────────────
 
@@ -237,6 +299,10 @@ class AcpSession(Session):
 
     async def _turn(self, text: str) -> None:
         self.buf, self.seen, self.last_error, self.limit_seen_turn = "", set(), None, False
+        self.ask_echo = ""
+        if self.open_asks:                     # владелец написал мимо карточки — вопрос закрыт
+            self.open_asks.clear()
+            self._live({"kind": "session", "session": self.public()})
         self.live, self.live_at = "", 0
         self.turn_started = time.monotonic()
         self._set_status("running")
@@ -273,7 +339,9 @@ class AcpSession(Session):
             self._event({"kind": "error", "code": code, "text": text[:600]})
 
     def _flush_text(self) -> None:   # не _flush: то имя у Session — отправка сообщения агенту
-        if self.buf.strip():
+        if self.ask_echo and self.buf.strip().lstrip("#*-> ").startswith(self.ask_echo[:80]):
+            self._live({"kind": "delta", "text": ""})       # пересказ вопросов карточки — не в ленту
+        elif self.buf.strip():
             self._event({"kind": "text", "text": self.buf.strip()})
         self.buf, self.live, self.live_at = "", "", 0
 
@@ -352,6 +420,19 @@ class AcpSession(Session):
         tid = str(u.get("toolCallId") or "")
         if not tid or u.get("kind") == "think":
             return
+        if tid not in self.open_asks and tid not in self.asked:
+            qs = self._ask_questions(u)
+            if qs:
+                self.seen.add(tid)
+                self.asked.add(tid)
+                self._flush_text()
+                self.open_asks[tid] = qs
+                self.ask_echo = qs[0]["question"]
+                self._event({"kind": "question", "rid": tid, "questions": _trim(qs)})
+                self._live({"kind": "session", "session": self.public()})
+                return
+        if tid in self.asked:
+            return
         if tid not in self.seen and (new or u.get("kind") or u.get("title")):
             self.seen.add(tid)
             name, inp = self._name_input(u)
@@ -390,7 +471,7 @@ class AcpSession(Session):
         call = params.get("toolCall") or {}
         kind = str(call.get("kind") or "other")
         access = self.access
-        if kind in READ_KINDS or self._is_send_file(call) or access == "full" or (access == "auto" and kind not in RISKY_KINDS):
+        if (kind in READ_KINDS or self._is_send_file(call) or self._ask_questions(call) or access == "full" or (access == "auto" and kind not in RISKY_KINDS)):
             return pick("allow_once", "allow_always")
         if access == "read":
             return pick("reject_once", "reject_always")

@@ -512,7 +512,8 @@ class Session:
             kind_of = str(data.get("task_type") or "")
             if "agent" not in kind_of and kind_of != "local_workflow":
                 return
-            self.agents[tid] = {"id": tid, "title": " ".join(str(data.get("description") or "").split())[:300],
+            self.agents[tid] = {"id": tid, "tool_use_id": str(data.get("tool_use_id") or "")[:120],
+                                "title": " ".join(str(data.get("description") or "").split())[:300],
                                 "now": "", "tool": "", "tools": 0, "tokens": 0, "started": time.time()}
             return
         task = self.agents.get(tid)
@@ -522,6 +523,8 @@ class Session:
             self.agents.pop(tid, None)
             return
         if kind == "task_progress":
+            if not task.get("tool_use_id") and data.get("tool_use_id"):
+                task["tool_use_id"] = str(data.get("tool_use_id") or "")[:120]
             now = " ".join(str(data.get("description") or "").split())[:300]
             if now and now != task["title"]:
                 task["now"] = now

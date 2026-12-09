@@ -519,7 +519,7 @@ class AcpSession(Session):
             raise acp.AcpError(-32602, "only form elicitation is supported")
         props = params["requestedSchema"].get("properties") or {}
         message = str(params.get("message") or "").strip()
-        fields = []                                       # (ключ, вопрос карточки, {подпись: значение}, тип)
+        raw_fields = []                                   # (ключ, вопрос карточки, {подпись: значение}, тип, multi, title, desc)
         for key, p in props.items():
             if not isinstance(p, dict):
                 continue
@@ -538,12 +538,25 @@ class AcpSession(Session):
             desc = str(p.get("description") or "").strip()
             question = "\n".join(x for x in (title, desc if desc != title else "") if x) or (
                 message if len(props) == 1 else key)
-            fields.append((key, question, choices, p.get("type"), multi))
+            raw_fields.append((key, question, choices, p.get("type"), multi, title, desc))
+        # Antigravity (ask_question) шлёт к каждому вопросу с вариантами второе строковое поле
+        # «Other / Optional free-form answer to: <вопрос>» — склеиваем его с родительской карточкой,
+        # а не плодим пустые карточки (иначе 4 вопроса превращаются в 8, 09.12.2026)
+        fields = []                                       # (ключ, вопрос карточки, choices, тип, multi, other_key)
+        for key, question, choices, kind, multi, title, desc in raw_fields:
+            if (fields and not choices and kind == "string"
+                    and (title.lower() == "other" or key.lower().endswith("_other") or key.lower() == "other")
+                    and ("free-form" in desc.lower() or fields[-1][1].splitlines()[0] in desc)):
+                prev = fields[-1]
+                if prev[2] and prev[5] is None:
+                    fields[-1] = (prev[0], prev[1], prev[2], prev[3], prev[4], key)
+                    continue
+            fields.append((key, question, choices, kind, multi, None))
         if not fields:
             raise acp.AcpError(-32602, "empty form")
         qs = [{"question": q, "multiSelect": multi,
                "options": [{"label": label, "description": d} for label, (_v, d) in choices.items()]}
-              for _k, q, choices, _t, multi in fields]
+              for _k, q, choices, _t, multi, _ok in fields]
         if message and len(fields) > 1:
             qs[0]["header"] = message[:80]
         tid = str(params.get("toolCallId") or "")
@@ -559,15 +572,27 @@ class AcpSession(Session):
         answers = sessions.match_answers(qs, answers)
         self._event({"kind": "answer", "rid": rid, "answers": answers})
         content = {}
-        for key, question, choices, kind, multi in fields:
+        for key, question, choices, kind, multi, other_key in fields:
             said = str(answers.get(question) or "").strip()
             if not said:
                 continue
             if multi:
                 parts = [x.strip() for x in said.split(", ")] if choices else [said]
-                content[key] = [choices[x][0] if x in choices else x for x in parts if x]
+                picked = [choices[x][0] for x in parts if x in choices]
+                custom = [x for x in parts if x and x not in choices]
+                if other_key and custom:
+                    content[other_key] = ", ".join(custom)
+                    if picked:
+                        content[key] = picked
+                else:
+                    content[key] = [choices[x][0] if x in choices else x for x in parts if x]
             elif said in choices:
                 content[key] = choices[said][0]
+            elif other_key:
+                content[other_key] = said
+                other_opt = next((v for lbl, (v, _d) in choices.items() if lbl.lower() == "other"), None)
+                if other_opt is not None:
+                    content[key] = other_opt
             elif kind in ("number", "integer"):
                 try:
                     content[key] = int(said) if kind == "integer" else float(said)

@@ -482,6 +482,7 @@ class Session:
         self.live_sent = 0.0
         self.live_at = 0                    # сколько текста ответа уже ушло сайту (delta add)
         self.live_full = 0.0
+        self.live_tail: asyncio.TimerHandle | None = None
         self.outbox: list[dict] = bridge.outbox(self.id)    # отложенные сообщения: ждут конца хода
         self.stopped = False                # «Стоп» — очередь ждёт владельца, а не уходит сама
         self.turn_failed = False            # ход упал (ошибка, лимит) — очередь тоже ждёт
@@ -855,6 +856,37 @@ class Session:
         except Exception as e:  # noqa: BLE001
             log.info("[%s] disconnect: %s", self.id, e)
 
+    def _delta_emit(self) -> None:
+        if self.live_tail:
+            self.live_tail.cancel()
+            self.live_tail = None
+        if self.live_at >= len(self.live):
+            return
+        now = time.monotonic()
+        self.live_sent = now
+        # дописанное, а не весь текст каждые 0,12 с; первый кусок и раз в 3 с — целиком
+        if now - self.live_full >= DELTA_FULL_SEC or self.live_at == 0:
+            self.live_full = now
+            self._live({"kind": "delta", "text": self.live})
+        else:
+            self._live({"kind": "delta", "add": self.live[self.live_at:], "at": self.live_at})
+        self.live_at = len(self.live)
+
+    def _delta_push(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self.live += chunk
+        if time.monotonic() - self.live_sent >= DELTA_EVERY_SEC:
+            self._delta_emit()
+        elif not self.live_tail:
+            self.live_tail = asyncio.get_running_loop().call_later(DELTA_EVERY_SEC, self._delta_emit)
+
+    def _delta_reset(self) -> None:
+        if self.live_tail:
+            self.live_tail.cancel()
+            self.live_tail = None
+        self.live, self.live_at, self.live_sent, self.live_full = "", 0, 0.0, 0.0
+
     def _handle(self, msg) -> None:
         if isinstance(msg, StreamEvent):
             if msg.parent_tool_use_id:
@@ -864,19 +896,9 @@ class Session:
             if kind == "message_start":
                 self._set_status("running")
             elif kind == "content_block_start" and (ev.get("content_block") or {}).get("type") == "text":
-                self.live, self.live_at = "", 0
+                self._delta_reset()
             elif kind == "content_block_delta" and (ev.get("delta") or {}).get("type") == "text_delta":
-                self.live += ev["delta"].get("text") or ""
-                now = time.monotonic()
-                if now - self.live_sent >= DELTA_EVERY_SEC:
-                    self.live_sent = now
-                    # дописанное, а не весь текст каждые 0,12 с; целиком — изредка, для тех, кто открыл посреди ответа
-                    if now - self.live_full >= DELTA_FULL_SEC:
-                        self.live_full = now
-                        self._live({"kind": "delta", "text": self.live})
-                    else:
-                        self._live({"kind": "delta", "add": self.live[self.live_at:], "at": self.live_at})
-                    self.live_at = len(self.live)
+                self._delta_push(ev["delta"].get("text") or "")
             return
         if RateLimitEvent is not None and isinstance(msg, RateLimitEvent):
             self._rate_limit(msg.rate_limit_info)
@@ -896,7 +918,7 @@ class Session:
                     self._event({"kind": "text", "text": block.text, "parent": parent,
                                  **({"uuid": msg_uuid} if msg_uuid else {})})
                     if not parent:
-                        self.live = ""
+                        self._delta_reset()
                 elif isinstance(block, ToolUseBlock):
                     self._event({"kind": "tool", "tid": block.id, "name": block.name, "input": _trim(block.input),
                                  "parent": parent, **({"uuid": msg_uuid} if msg_uuid else {})})

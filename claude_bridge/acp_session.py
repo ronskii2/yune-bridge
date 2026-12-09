@@ -310,7 +310,7 @@ class AcpSession(Session):
         if self.open_asks:                     # владелец написал мимо карточки — вопрос закрыт
             self.open_asks.clear()
             self._live({"kind": "session", "session": self.public()})
-        self.live, self.live_at = "", 0
+        self._delta_reset()
         self.turn_started = time.monotonic()
         self._set_status("running")
         res = await self.proc.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]})
@@ -324,7 +324,8 @@ class AcpSession(Session):
         stripped = self.buf.strip()
         quota_text = bool(stripped and len(stripped) <= 400 and "\n\n" not in stripped and QUOTA_MSG_RE.search(stripped))
         if quota_text:
-            self.buf, self.live, self.live_at = "", "", 0
+            self.buf = ""
+            self._delta_reset()
             self._error(stripped)
         else:
             self._flush_text()
@@ -357,7 +358,8 @@ class AcpSession(Session):
             self._live({"kind": "delta", "text": ""})       # пересказ вопросов карточки — не в ленту
         elif self.buf.strip():
             self._event({"kind": "text", "text": self.buf.strip()})
-        self.buf, self.live, self.live_at = "", "", 0
+        self.buf = ""
+        self._delta_reset()
 
     # ── агент → мы ───────────────────────────────────────────────────────────────────────────────────────────
 
@@ -401,16 +403,7 @@ class AcpSession(Session):
             if self.late:
                 self.late.cancel()
             self.late = asyncio.create_task(self._late_flush())
-        self.live += chunk
-        now = time.monotonic()
-        if now - self.live_sent >= DELTA_EVERY_SEC:
-            self.live_sent = now
-            if now - self.live_full >= DELTA_FULL_SEC:
-                self.live_full = now
-                self._live({"kind": "delta", "text": self.live})
-            else:
-                self._live({"kind": "delta", "add": self.live[self.live_at:], "at": self.live_at})
-            self.live_at = len(self.live)
+        self._delta_push(chunk)
 
     async def _late_flush(self) -> None:
         await asyncio.sleep(3)

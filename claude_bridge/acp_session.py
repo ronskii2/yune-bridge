@@ -273,7 +273,7 @@ class AcpSession(Session):
 
     async def _submit(self, text: str, images: list[str]) -> None:
         if not self.row["claude_id"]:
-            extra = (sessions.SEND_FILE_NOTE + "\n" if sessions.LOCAL_BRIDGE else "") + (
+            extra = (sessions.send_file_note(self.visual_boards) + "\n" if sessions.LOCAL_BRIDGE else "") + (
                 sessions.YUNE_NOTE + "\n" if sessions.YUNE_MCP else "")
             text = codex_session.preamble() + extra + text
         self.queue.append(text)

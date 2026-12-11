@@ -192,7 +192,7 @@ file (source, $VAR).
 To show the owner a file (a screenshot of your work, an image, PDF, archive, log) — use the mcp__lozhka__send_file
 tool: images and video appear right in the feed, anything else as a download. Page screenshots — Playwright on this
 machine.
-Files the owner sent are at the paths given in the message — open them with Read.
+{boards}Files the owner sent are at the paths given in the message — open them with Read.
 Reply in the language the owner writes in, even if the machine's settings or rules ask for another language.
 """
 
@@ -211,9 +211,20 @@ YUNE_NOTE = ("Yune tools (images, video, music, voice, reading links, presentati
              "project via project_file_put (accepts text, url, media id, or local path on this machine) and group "
              "product assets with project_product. Always state clearly in your reply where each file lives — in a Yune "
              "Project (with /projects/ID link) or locally on this computer (show local files with send_file).\n")
+VISUAL_BOARDS_NOTE = (
+    "Visual choice boards: whenever creating anything visual or taste-driven (UI, layouts, animations, video, photos, "
+    "banners, logos, characters, fonts, color palettes), do not guess taste on a single draft — render a clean grid "
+    "image (e.g., 5 palettes, 7 fonts, 6 logos/characters/UI variants) or grid video (animations/transitions) and send "
+    "it via send_file with `board={cols, rows, title, multi, items}` (or `<!--board:{...}-->` at the end of "
+    "`caption`): the site turns it into clickable tiles with checkboxes and accumulates picks across multiple boards.\n"
+)
 SEND_FILE_NOTE = ("To show the owner a file (a screenshot of your work, an image, video, PDF, archive, log) in the "
                   "session feed on the site — use the send_file tool from the lozhka MCP server: images and video "
                   "appear right in the feed, anything else as a download.\n")
+
+
+def send_file_note(visual_boards: bool = True) -> str:
+    return SEND_FILE_NOTE + (VISUAL_BOARDS_NOTE if visual_boards else "")
 
 
 # ключи — как просить без расширения; расширение со своим тулом ключей отдаёт свой текст (keys_prompt)
@@ -231,9 +242,11 @@ def keys_note() -> str:
     return KEYS_YUNE if YUNE_MCP else KEYS
 
 
-def append_prompt() -> str:  # i18n: model
+def append_prompt(visual_boards: bool = True) -> str:  # i18n: model
     keys = extension.attr("keys_prompt")
-    text = APPEND.replace("{keys}", (keys() if keys else "") or keys_note())
+    text = (APPEND
+            .replace("{keys}", (keys() if keys else "") or keys_note())
+            .replace("{boards}", VISUAL_BOARDS_NOTE if visual_boards else ""))
     return text + YUNE_NOTE if YUNE_MCP else text
 
 
@@ -613,15 +626,45 @@ class Session:
         tools = extension.attr("tools")
         return list(tools(self)) if tools else []
 
+    @staticmethod
+    def _clean_board(raw) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            cols = max(1, min(8, int(raw.get("cols") or 0)))
+            rows = max(1, min(8, int(raw.get("rows") or 0)))
+        except (TypeError, ValueError):
+            return None
+        items = raw.get("items")
+        if not isinstance(items, list) or not items:
+            return None
+        clean = []
+        for idx, it in enumerate(items[:cols * rows]):
+            if isinstance(it, str):
+                clean.append({"id": str(idx + 1), "label": it[:80]})
+            elif isinstance(it, dict):
+                cid = str(it.get("id") if it.get("id") is not None else (idx + 1)).strip()[:24]
+                clean.append({"id": cid or str(idx + 1), "label": str(it.get("label") or "").strip()[:80]})
+        if not clean:
+            return None
+        out: dict = {"cols": cols, "rows": rows, "items": clean}
+        if raw.get("title"):
+            out["title"] = str(raw["title"]).strip()[:120]
+        if "multi" in raw:
+            out["multi"] = bool(raw["multi"])
+        return out
+
     def _file_tool(self):
         schema = {"type": "object",
                   "properties": {"path": {"type": "string", "description": "Absolute path to the file on this machine"},
-                                 "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"}},
+                                 "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"},
+                                 "board": {"type": "object", "description": "Optional interactive checkbox tile picker sliced from a grid image (fonts, palettes, logos, photos, characters, UI) or grid video (animations, transitions): {cols, rows, title?, multi?, items: [{id, label}]}"}},
                   "required": ["path"]}
 
         @tool("send_file", "Show the owner a file from this machine in the session feed on the site: images and video "
               "right in the feed, anything else as a download. Up to 50 MB. The file is copied, the original can keep "
-              "changing.", schema)
+              "changing. Pass optional `board` on any grid image or grid video (fonts, palettes, logos, photos, "
+              "characters, UI, animations) to turn cells into clickable selection tiles.", schema)
         async def send_file(args):
             path = os.path.expanduser(str(args.get("path") or ""))
             if not os.path.isabs(path):
@@ -631,7 +674,11 @@ class Session:
             except (OSError, BridgeError) as e:
                 return {"content": [{"type": "text", "text": f"File not sent: {e}"}], "is_error": True}
             info.pop("path", None)
-            self._event({"kind": "file", **info, "caption": str(args.get("caption") or "")[:1000]})
+            ev = {"kind": "file", **info, "caption": str(args.get("caption") or "")[:1000]}
+            board = self._clean_board(args.get("board"))
+            if board:
+                ev["board"] = board
+            self._event(ev)
             return {"content": [{"type": "text", "text": f"The owner sees {info['name']} in the feed."}]}
 
         return send_file
@@ -786,7 +833,7 @@ class Session:
                                                          + [self._file_tool()] + self._agent_tools()),
                          **({"yune": yune_mcp_server(self.id)} if YUNE_MCP else {})},
             include_partial_messages=True, setting_sources=["user", "project", "local"],
-            system_prompt={"type": "preset", "preset": "claude_code", "append": append_prompt()},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": append_prompt(self.visual_boards)},
             # мышление — скрытым: на сайт его не шлём, сводку (по-английски) незачем и получать (15.11.2026)
             thinking={"type": "adaptive", "display": "omitted"},
             # строка потока больше 1 МБ (снимок экрана в ответе инструмента) роняла чтение по умолчанию (14.11.2026)
@@ -1316,6 +1363,8 @@ class Session:
         files = [f for f in (self.bridge.file_info(self.id, fid) for fid in (fids or [])[:20]) if f]
         if not text and not files:
             raise BridgeError("empty message")
+        if isinstance(answer, dict) and "visual_boards" in answer:
+            self.visual_boards = bool(answer["visual_boards"])
         self.last_active = time.monotonic()
         if self.row.get("snoozed"):
             self.bridge.update(self.id, snoozed=0)          # написал в отложенную — снова в работе
@@ -1387,6 +1436,8 @@ class Session:
         files = [f for q in items for f in (self.bridge.file_info(self.id, fid) for fid in q.get("files") or []) if f]
         for q in items:
             answer = q.get("answer") or answer
+        if isinstance(answer, dict) and "visual_boards" in answer:
+            self.visual_boards = bool(answer["visual_boards"])
         if items:
             # режим ответа хода — в событии: сайт рисует ответ плеером, только если ход шёл в «Видео», а не по
             # нынешнему выбору под полем (иначе смена режима перекрашивала прежние ответы)
@@ -1410,6 +1461,7 @@ class Session:
         asyncio.create_task(self._deliver(text))
 
     answer_mode: str | None = None       # режим ответа, о котором агент уже знает в этом процессе моста
+    visual_boards: bool = True           # подсказка про визуальные доски выбора (настройка в профиле пользователя)
 
     def _answer_note(self, answer: dict | None) -> str:
         """Режим ответа на сайте («Текстом» / «Аудио» / «Видео») — агенту в конце сообщения, в ленту не попадает.
@@ -1907,7 +1959,8 @@ class Bridge:
 
     def create(self, project: str, model: str | None, effort: str | None, agent: str | None = None,
                intro: str | None = None, origin: str | None = None, access: str | None = None,
-               rules: dict | None = None, branch: str | None = None, cwd: str | None = None) -> Session:
+               rules: dict | None = None, branch: str | None = None, cwd: str | None = None,
+               visual_boards: bool = True) -> Session:
         """cwd — папка worktree ветки branch (projects.branch_dir, server.py); без неё — папка проекта."""
         card = projects.resolve(project)
         if not card:
@@ -1935,6 +1988,7 @@ class Bridge:
                          access, json.dumps(rules, ensure_ascii=False) if rules else None,
                          branch.strip() if branch and cwd != card["path"] else None))
         session = self.get(sid)
+        session.visual_boards = bool(visual_boards)
         self.publish({"session": sid, "kind": "session", "session": session.public()})
         return session
 

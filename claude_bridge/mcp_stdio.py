@@ -24,13 +24,38 @@ TOOL = {
     "name": "send_file",
     "description": (
         "Show the owner a file from this machine in the session feed on the site: images and video right in the feed, "
-        "anything else as a download. Up to 50 MB. The file is copied, the original can keep changing."
+        "anything else as a download. Up to 50 MB. The file is copied, the original can keep changing. "
+        "For any visual choice (fonts, palettes, logos, photos, characters, banners, UI mockups, animations, "
+        "transitions), send a grid image or grid video with optional `board` ({cols, rows, title?, multi?, "
+        "items: [{id, label}]}) to render clickable selection tiles with checkboxes."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Absolute path to the file on this machine"},
             "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"},
+            "board": {
+                "type": "object",
+                "description": "Optional interactive checkbox tile picker sliced from a grid image or grid video ({cols, rows, title?, multi?, items: [{id, label}]})",
+                "properties": {
+                    "title": {"type": "string"},
+                    "cols": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "rows": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "multi": {"type": "boolean"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "label": {"type": "string"},
+                            },
+                            "required": ["id"],
+                        },
+                    },
+                },
+                "required": ["cols", "rows", "items"],
+            },
         },
         "required": ["path"],
     },
@@ -49,7 +74,7 @@ class _UnixHTTP(http.client.HTTPConnection):
         self.sock = s
 
 
-def _post_sendfile(path: str, caption: str) -> tuple[bool, str]:
+def _post_sendfile(path: str, caption: str, board: dict | None = None) -> tuple[bool, str]:
     sid = os.environ.get("YUNE_BRIDGE_SESSION") or ""
     token = os.environ.get("YUNE_BRIDGE_TOKEN") or ""
     url = os.environ.get("YUNE_BRIDGE_URL") or ""
@@ -57,7 +82,10 @@ def _post_sendfile(path: str, caption: str) -> tuple[bool, str]:
     if not sid or not (url or sock_path):
         return False, "File not sent: bridge endpoint is not configured."
 
-    body = json.dumps({"path": path, "caption": caption}, ensure_ascii=False).encode("utf-8")
+    payload: dict = {"path": path, "caption": caption}
+    if isinstance(board, dict):
+        payload["board"] = board
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
     if token:
         headers["X-Bridge-Token"] = token
@@ -202,7 +230,8 @@ def _handle(msg: dict) -> dict | None:
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         path = str(args.get("path") or "").strip()
         caption = str(args.get("caption") or "")
-        ok, text = _post_sendfile(path, caption)
+        board = args.get("board") if isinstance(args.get("board"), dict) else None
+        ok, text = _post_sendfile(path, caption, board)
         res: dict = {"content": [{"type": "text", "text": text}]}
         if not ok:
             res["isError"] = True

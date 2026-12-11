@@ -417,7 +417,8 @@ def make_app(bridge: Bridge) -> web.Application:
             session = bridge.create(project, body.get("model"), body.get("effort"), str(body.get("agent") or "claude"),
                                     intro=device_note(body.get("device")), access=body.get("access"),
                                     rules=body.get("rules") if isinstance(body.get("rules"), dict) else None,
-                                    branch=branch, cwd=tree)
+                                    branch=branch, cwd=tree,
+                                    visual_boards=bool(body.get("visual_boards", True)))
         except BridgeError as e:
             return _error(str(e))
         return _json({"ok": True, "session": session.public()})
@@ -571,7 +572,11 @@ def make_app(bridge: Bridge) -> web.Application:
                     path = os.path.join(session.row["cwd"], path)
                 info = await asyncio.to_thread(bridge.store_file, session.id, path)
                 info.pop("path", None)
-                session._event({"kind": "file", **info, "caption": str(body.get("caption") or "")[:1000]})
+                ev = {"kind": "file", **info, "caption": str(body.get("caption") or "")[:1000]}
+                board = session._clean_board(body.get("board"))
+                if board:
+                    ev["board"] = board
+                session._event(ev)
                 return _json({"ok": True, **info})
             elif name == "open":               # путь из ленты — открыть на этой машине (как двойной клик в Finder)
                 await open_local(session.row["cwd"], str(body.get("path") or ""), bool(body.get("reveal")))

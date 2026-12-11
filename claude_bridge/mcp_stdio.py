@@ -27,7 +27,8 @@ TOOL = {
         "anything else as a download. Up to 50 MB. The file is copied, the original can keep changing. "
         "For any visual choice (fonts, palettes, logos, photos, characters, banners, UI mockups, animations, "
         "transitions), send a grid image or grid video with optional `board` ({cols, rows, title?, multi?, "
-        "items: [{id, label}]}) to render clickable selection tiles with checkboxes."
+        "view?, items: [{id, label}]}) to render clickable selection tiles (or a 1-by-1 slide carousel when "
+        "`view: 'slide'` or `cols: 1` for large full-width variants)."
     ),
     "inputSchema": {
         "type": "object",
@@ -36,12 +37,13 @@ TOOL = {
             "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"},
             "board": {
                 "type": "object",
-                "description": "Optional interactive checkbox tile picker sliced from a grid image or grid video ({cols, rows, title?, multi?, items: [{id, label}]})",
+                "description": "Optional interactive checkbox tile picker sliced from a grid image or grid video ({cols, rows, title?, multi?, view?: 'grid'|'slide', items: [{id, label}]})",
                 "properties": {
                     "title": {"type": "string"},
                     "cols": {"type": "integer", "minimum": 1, "maximum": 8},
                     "rows": {"type": "integer", "minimum": 1, "maximum": 8},
                     "multi": {"type": "boolean"},
+                    "view": {"type": "string", "enum": ["grid", "slide"]},
                     "items": {
                         "type": "array",
                         "items": {

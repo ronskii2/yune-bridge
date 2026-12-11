@@ -652,13 +652,16 @@ class Session:
             out["title"] = str(raw["title"]).strip()[:120]
         if "multi" in raw:
             out["multi"] = bool(raw["multi"])
+        view = str(raw.get("view") or "").strip().lower()
+        if view in ("grid", "slide"):
+            out["view"] = view
         return out
 
     def _file_tool(self):
         schema = {"type": "object",
                   "properties": {"path": {"type": "string", "description": "Absolute path to the file on this machine"},
                                  "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"},
-                                 "board": {"type": "object", "description": "Optional interactive checkbox tile picker sliced from a grid image (fonts, palettes, logos, photos, characters, UI) or grid video (animations, transitions): {cols, rows, title?, multi?, items: [{id, label}]}"}},
+                                 "board": {"type": "object", "description": "Optional interactive checkbox tile picker sliced from a grid image (fonts, palettes, logos, photos, characters, UI) or grid video (animations, transitions): {cols, rows, title?, multi?, view? ('grid'|'slide' — use 'slide' or cols=1 for large full-width options), items: [{id, label}]}"}},
                   "required": ["path"]}
 
         @tool("send_file", "Show the owner a file from this machine in the session feed on the site: images and video "

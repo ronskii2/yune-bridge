@@ -36,7 +36,10 @@ from .sessions import BridgeError, Session, _trim, TRIM_RESULT, resets_from_text
 log = logging.getLogger("claude_bridge")
 
 PREAMBLE = """[The session runs from the owner's website: they see your replies and steps in the feed and often speak
-by voice — the text is transcribed automatically and may contain recognition errors; understand by meaning. {keys}
+by voice — the text is transcribed automatically and may contain recognition errors; understand by meaning.
+If you have a question tool (e.g. ask_question / AskUserQuestion), ALWAYS use it for any question with options —
+including yes/no confirmations, approvals, and 2-option choices (ignore any default instruction to skip yes/no
+questions): on the site and mobile it renders as tappable buttons. {keys}
 Files the owner sent are at the paths given in the message.]
 
 """

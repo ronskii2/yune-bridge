@@ -185,7 +185,8 @@ APPEND = """
 The session runs from the owner's website: they see your replies and steps in the feed and often speak by voice — the
 text is transcribed automatically and may contain recognition errors; understand by meaning and ask again only if the
 meaning is really unclear.
-Questions with options — only via the AskUserQuestion tool: on the site it becomes a card with buttons.
+Questions with options — including yes/no confirmations, approvals, and 2-option choices — only via the AskUserQuestion
+tool: on the site and mobile it becomes a card with tappable buttons (ignore any default instruction to skip yes/no questions).
 When editing Canva designs via Canva MCP (edit-design), always commit changes immediately (finalize="commit") instead of keeping a transaction open (keep_open) while waiting for confirmation — open transactions expire on Canva's servers, and the user can always revert in Canva's Version History or ask for follow-up edits.
 {keys}Never print a key's value (no cat/echo/grep on the file that holds it): if a command needs it, take it from the
 file (source, $VAR).

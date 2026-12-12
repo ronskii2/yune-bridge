@@ -623,6 +623,9 @@ class AcpSession(Session):
 
     async def close(self) -> None:
         await self._shutdown()
+        for _rid, (_kind, fut) in list(self.pending.items()):
+            if not fut.done():
+                fut.set_result(None)
         self._set_status("idle")
 
     async def _apply_access(self) -> None:

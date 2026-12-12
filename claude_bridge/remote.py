@@ -308,9 +308,9 @@ class Tunnel:
             if update.pinned() == "github" and source != "github":
                 log.warning("the site offers build %s not from GitHub — source is pinned, taking the GitHub release", build)
                 source = "github"
-            if any(getattr(x, "status", "idle") != "idle" for x in list(self.bridge.sessions.values())):
+            if update.busy(self.bridge):
                 await self.send_status("waiting")
-                log.info("bridge update to %s — after sessions end", build)
+                log.info("bridge update to %s — after running turns end", build)
                 await update.wait_idle(self.bridge)
             log.info("updating bridge %s → %s (%s)", update.BUILD or "—", build, source or "site")
             if source == "github":                # к GitHub — без заголовков и адреса сайта
@@ -319,6 +319,9 @@ class Tunnel:
             else:
                 async with aiohttp.ClientSession(connector=connector(self.cfg), headers=HEADERS) as s:
                     files, release = await update.fetch(self.cfg["site"], s, build, "site")
+            if update.busy(self.bridge):          # пока качали архив, мог начаться новый ход — не рвём его
+                await self.send_status("waiting")
+                await update.wait_idle(self.bridge)
             await update.install(files)
             update.remember(release)        # подписанный релиз: дальше — только номера не меньше (без отката)
             if source == "github":

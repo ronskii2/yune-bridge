@@ -329,6 +329,9 @@ class PiSession(Session):
     async def close(self) -> None:
         proc = self.proc
         self.proc = None
+        for _rid, (_kind, fut) in list(self.pending.items()):
+            if not fut.done():
+                fut.set_result(None)
         if proc and proc.returncode is None:
             try:
                 proc.stdin.close()

@@ -472,8 +472,14 @@ def make_app(bridge: Bridge) -> web.Application:
                 answers = body.get("answers")
                 if not isinstance(answers, dict):
                     return _error("answers must be an object")
-                session.resolve(str(body.get("rid")), "question",
-                                {str(k)[:TRIM_KEY]: str(v)[:4000] for k, v in answers.items()})
+                fids = body.get("files") if isinstance(body.get("files"), list) else []
+                answer_cfg = body.get("answer") if isinstance(body.get("answer"), dict) else None
+                files_taken = await session.answer_question(
+                    str(body.get("rid")),
+                    {str(k)[:TRIM_KEY]: str(v)[:4000] for k, v in answers.items()},
+                    [str(f) for f in fids], answer_cfg,
+                )
+                return _json({"ok": True, "session": session.public(), "files_taken": bool(files_taken)})
             elif name == "secret":
                 value = None if body.get("cancel") else str(body.get("value") or "")
                 if value is not None and not value.strip():

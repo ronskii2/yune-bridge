@@ -1377,6 +1377,56 @@ class Session:
         if not entry[1].done():
             entry[1].set_result(value)
 
+    async def answer_question(self, rid: str, answers: dict[str, str], fids: list[str] | None = None,
+                              answer: dict | None = None) -> bool:
+        """Ответ на вопрос (AskUserQuestion / ask_question). Живой запрос — будим _wait (False: файлы идут отдельно);
+        если мост перезапускался, пока вопрос висел — отмечаем его отвеченным и продолжаем сессию с выбранными ответами
+        (True: приложенные файлы уже включены в этот ход)."""
+        entry = self.pending.get(rid)
+        if entry and entry[0] == "question":
+            if not entry[1].done():
+                entry[1].set_result(answers)
+            return False
+        rows = self.bridge.db.execute(
+            "SELECT id, data FROM events WHERE session = ? ORDER BY id DESC LIMIT 200", (self.id,)
+        ).fetchall()
+        q_ev = None
+        for r in rows:
+            ev = json.loads(r["data"] or "{}")
+            if ev.get("rid") != rid:
+                continue
+            if ev.get("kind") == "answer":
+                raise BridgeError("this question is already closed")
+            if ev.get("kind") == "question":
+                q_ev = ev
+                break
+        if not q_ev:
+            raise BridgeError("this question is already closed")
+        matched = match_answers(q_ev.get("questions") or [], answers)
+        if isinstance(answer, dict) and "visual_boards" in answer:
+            self.visual_boards = bool(answer["visual_boards"])
+        self.last_active = time.monotonic()
+        if self.row.get("snoozed"):
+            self.bridge.update(self.id, snoozed=0)
+        self._event({"kind": "answer", "rid": rid, "answers": matched})
+        clean_fids = [str(f) for f in (fids or [])[:20] if f]
+        files = [f for f in (self.bridge.file_info(self.id, fid) for fid in clean_fids) if f]
+        images = [f["path"] for f in files if f["mime"].startswith("image/")]
+        pairs = "\n".join(f"- {q} → {a}" for q, a in matched.items())
+        prompt = f"Answering your previous question (the bridge restarted while waiting for the reply):\n{pairs}\n\nContinue with these answers in mind."
+        if self.status != "idle":
+            await self.send(prompt, clean_fids, answer, mode="auto")
+            return True
+        if files:
+            prompt += "\n\nFiles from the owner:\n" + "\n".join(
+                f"- {f['path']} ({f['name']}, {f['mime']})" for f in files
+            )
+        self.stopped = False
+        prompt = self._with_intro(prompt) + self._answer_note(answer) + self._access_note()
+        self._live({"kind": "session", "session": self.public()})
+        await self._submit(prompt, images)
+        return True
+
     # ── действия владельца ──────────────────────────────────────────────────
 
     async def send(self, text: str, fids: list[str] | None = None, answer: dict | None = None,

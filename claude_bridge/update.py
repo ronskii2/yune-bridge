@@ -58,7 +58,7 @@ RELEASE_CTX = b"yune-bridge/release/v1"
 MANIFEST_RE = re.compile(rb"\Ayune-bridge release v1\nbuild ([0-9a-f]{12})\ncontent ([0-9a-f]{64})\nseq ([0-9]{1,15})\n\Z")
 BUILD_RE = re.compile(r"^[0-9a-f]{12}$")
 CAPS = ["update", "github"]
-IDLE_CHECK_SEC = 30
+IDLE_CHECK_SEC = 5
 PIP_TIMEOUT_SEC = 900
 DATA = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
 PIN = os.path.join(DATA, "update-source")
@@ -238,9 +238,16 @@ def pin(source: str) -> None:
         os.remove(PIN)
 
 
+def busy(bridge) -> bool:
+    """True, если хотя бы одна сессия буквально сейчас выполняет ход (running).
+    Сессии в waiting (ждут ответа владельца на вопрос/разрешение) не блокируют обновление: они могут висеть часами,
+    а после перезапуска моста карточка вопроса остаётся открытой и ответ продолжает сессию."""
+    return any(getattr(s, "status", "idle") == "running" for s in list(bridge.sessions.values()))
+
+
 async def wait_idle(bridge) -> None:
-    """Ждать, пока ни одна сессия не идёт и не ждёт ответа владельца."""
-    while any(getattr(s, "status", "idle") != "idle" for s in list(bridge.sessions.values())):
+    """Ждать, пока ни одна сессия не выполняет ход (running)."""
+    while busy(bridge):
         await asyncio.sleep(IDLE_CHECK_SEC)
 
 

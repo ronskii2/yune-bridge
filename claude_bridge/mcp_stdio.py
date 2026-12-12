@@ -26,23 +26,25 @@ TOOL = {
         "Show the owner a file from this machine in the session feed on the site: images and video right in the feed, "
         "anything else as a download. Up to 50 MB. The file is copied, the original can keep changing. "
         "For any visual choice (fonts, palettes, logos, photos, characters, banners, UI mockups, animations, "
-        "transitions), send a grid image or grid video with optional `board` ({cols, rows, title?, multi?, "
-        "view?, items: [{id, label}]}) to render clickable selection tiles (or a 1-by-1 slide carousel when "
-        "`view: 'slide'` or `cols: 1` for large full-width variants)."
+        "transitions), render each variant as its own image or video file and send them in one call with `board` "
+        "({title?, mode?, multi?, cols?, view?, items: [{id, label, path}]}) instead of `path`: the site shows them as "
+        "tiles. mode 'choice' (default) — the owner ticks the variants they like; 'feedback' — no ticks, the owner "
+        "looks and marks up what to change. One file — no board. Never draw several variants into one grid image: "
+        "the site does not slice it."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Absolute path to the file on this machine"},
+            "path": {"type": "string", "description": "Absolute path to the file on this machine (not needed with board)"},
             "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"},
             "board": {
                 "type": "object",
-                "description": "Optional interactive checkbox tile picker sliced from a grid image or grid video ({cols, rows, title?, multi?, view?: 'grid'|'slide', items: [{id, label}]})",
+                "description": "Optional board of variants, one file per variant (2–16 images or videos)",
                 "properties": {
                     "title": {"type": "string"},
-                    "cols": {"type": "integer", "minimum": 1, "maximum": 8},
-                    "rows": {"type": "integer", "minimum": 1, "maximum": 8},
+                    "mode": {"type": "string", "enum": ["choice", "feedback"]},
                     "multi": {"type": "boolean"},
+                    "cols": {"type": "integer", "minimum": 1, "maximum": 4},
                     "view": {"type": "string", "enum": ["grid", "slide"]},
                     "items": {
                         "type": "array",
@@ -51,15 +53,15 @@ TOOL = {
                             "properties": {
                                 "id": {"type": "string"},
                                 "label": {"type": "string"},
+                                "path": {"type": "string", "description": "Absolute path to this variant's file"},
                             },
-                            "required": ["id"],
+                            "required": ["id", "path"],
                         },
                     },
                 },
-                "required": ["cols", "rows", "items"],
+                "required": ["items"],
             },
         },
-        "required": ["path"],
     },
 }
 
@@ -115,7 +117,7 @@ def _post_sendfile(path: str, caption: str, board: dict | None = None) -> tuple[
     if resp.status != 200 or not data.get("ok"):
         err = data.get("error") or f"HTTP {resp.status}"
         return False, f"File not sent: {err}"
-    return True, f"The owner sees {data.get('name') or os.path.basename(path)} in the feed."
+    return True, data.get("text") or f"The owner sees {data.get('name') or os.path.basename(path)} in the feed."
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):

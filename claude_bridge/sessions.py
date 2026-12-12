@@ -214,11 +214,17 @@ YUNE_NOTE = ("Yune tools (images, video, music, voice, reading links, presentati
              "Project (with /projects/ID link) or locally on this computer (show local files with send_file).\n")
 VISUAL_BOARDS_NOTE = (
     "Visual choice boards: whenever creating anything visual or taste-driven (UI, layouts, animations, video, photos, "
-    "banners, logos, characters, fonts, color palettes), do not guess taste on a single draft — render a clean grid "
-    "image (e.g., 5 palettes, 7 fonts, 6 logos/characters/UI variants) or grid video (animations/transitions) and send "
-    "it via send_file with `board={cols, rows, title, multi, items}` (or `<!--board:{...}-->` at the end of "
-    "`caption`): the site turns it into clickable tiles with checkboxes and accumulates picks across multiple boards.\n"
+    "banners, logos, characters, fonts, color palettes), do not guess taste on a single draft — render each variant "
+    "as its own image or video file (e.g., 5 palettes, 7 fonts, 6 logos/characters/UI variants) and send them in one "
+    "send_file call with `board={title, mode, multi, items: [{id, label, path}]}`: the site shows them as tiles. "
+    "mode `choice` — the owner ticks the variants they like (picks accumulate across boards); mode `feedback` — no "
+    "ticks, the owner just looks and marks up what to change. One file — send it without a board. Never draw a grid "
+    "of variants into one image: the site does not slice it.\n"
 )
+BOARD_SCHEMA_NOTE = ("Optional board of variants, one file per variant: {title?, mode? ('choice' — the owner ticks the "
+                     "ones they like, default; 'feedback' — no ticks, the owner looks and marks up), multi? (choice: "
+                     "several picks, default true), cols? (1–4, layout hint), view? ('grid'|'slide' — 'slide' for big "
+                     "full-width variants), items: [{id, label, path}] (2–16 images or videos)}")
 SEND_FILE_NOTE = ("To show the owner a file (a screenshot of your work, an image, video, PDF, archive, log) in the "
                   "session feed on the site — use the send_file tool from the lozhka MCP server: images and video "
                   "appear right in the feed, anything else as a download.\n")
@@ -627,63 +633,77 @@ class Session:
         tools = extension.attr("tools")
         return list(tools(self)) if tools else []
 
-    @staticmethod
-    def _clean_board(raw) -> dict | None:
-        if not isinstance(raw, dict):
-            return None
-        try:
-            cols = max(1, min(8, int(raw.get("cols") or 0)))
-            rows = max(1, min(8, int(raw.get("rows") or 0)))
-        except (TypeError, ValueError):
-            return None
-        items = raw.get("items")
-        if not isinstance(items, list) or not items:
-            return None
+    # ── доска вариантов (владелец 12.12.2026): файл на каждый вариант, сайт ничего не режет ───────────────────────────
+    # Раньше агент присылал одну картинку-сетку, а сайт резал её на cols×rows — сетки с заголовком и полями резались
+    # поперёк, а пометки к вырезанной плитке не прикладывались. Теперь у каждого варианта свой файл; один файл — без доски.
+    # mode: choice — выбор галочками (как было), feedback — только смотреть и оставлять пометки, без галочек
+    BOARD_MAX = 16
+
+    def _local_path(self, raw: str) -> str:
+        path = os.path.expanduser(str(raw or "").strip())
+        return path if os.path.isabs(path) else os.path.join(self.row["cwd"], path)
+
+    def file_event(self, path: str, caption: str, raw_board=None) -> tuple[dict, str]:
+        """Событие «файл» для ленты (send_file): один файл или доска из файлов. Возвращает (событие, ответ агенту)."""
+        caption = str(caption or "")[:1000]
+        board = raw_board if isinstance(raw_board, dict) else None
+        items = [it for it in (board or {}).get("items") or [] if isinstance(it, dict)] if board else []
+        if board and not any(str(it.get("path") or "").strip() for it in items):
+            raise BridgeError("board takes one file per option: board.items = [{id, label, path}, …] — render every "
+                              "variant as its own image or video file; the site no longer slices a grid image")
+        with_path = [it for it in items if str(it.get("path") or "").strip()][:self.BOARD_MAX]
+        if len(with_path) < 2:
+            # один вариант — это просто файл: доска не нужна
+            single = (with_path[0].get("path") if with_path else "") or path
+            if not str(single or "").strip():
+                raise BridgeError("empty path")
+            info = self.bridge.store_file(self.id, self._local_path(single))
+            info.pop("path", None)
+            note = " (one file — sent without a board)" if board else ""
+            return {"kind": "file", **info, "caption": caption}, f"The owner sees {info['name']} in the feed.{note}"
         clean = []
-        for idx, it in enumerate(items[:cols * rows]):
-            if isinstance(it, str):
-                clean.append({"id": str(idx + 1), "label": it[:80]})
-            elif isinstance(it, dict):
-                cid = str(it.get("id") if it.get("id") is not None else (idx + 1)).strip()[:24]
-                clean.append({"id": cid or str(idx + 1), "label": str(it.get("label") or "").strip()[:80]})
-        if not clean:
-            return None
-        out: dict = {"cols": cols, "rows": rows, "items": clean}
-        if raw.get("title"):
-            out["title"] = str(raw["title"]).strip()[:120]
-        if "multi" in raw:
-            out["multi"] = bool(raw["multi"])
-        view = str(raw.get("view") or "").strip().lower()
+        for idx, it in enumerate(with_path):
+            info = self.bridge.store_file(self.id, self._local_path(it["path"]))
+            info.pop("path", None)
+            cid = str(it.get("id") if it.get("id") is not None else idx + 1).strip()[:24] or str(idx + 1)
+            clean.append({"id": cid, "label": str(it.get("label") or "").strip()[:80], **info})
+        out: dict = {"mode": "feedback" if str(board.get("mode") or "").strip().lower() == "feedback" else "choice",
+                     "items": clean}
+        if board.get("title"):
+            out["title"] = str(board["title"]).strip()[:120]
+        if "multi" in board:
+            out["multi"] = bool(board["multi"])
+        try:
+            if board.get("cols"):
+                out["cols"] = max(1, min(4, int(board["cols"])))
+        except (TypeError, ValueError):
+            pass
+        view = str(board.get("view") or "").strip().lower()
         if view in ("grid", "slide"):
             out["view"] = view
-        return out
+        first = {k: clean[0][k] for k in ("fid", "name", "mime", "size") if k in clean[0]}
+        ev = {"kind": "file", **first, "caption": caption, "board": out}
+        return ev, f"The owner sees a board of {len(clean)} options ({out['mode']}) in the feed."
 
     def _file_tool(self):
         schema = {"type": "object",
-                  "properties": {"path": {"type": "string", "description": "Absolute path to the file on this machine"},
+                  "properties": {"path": {"type": "string", "description": "Absolute path to the file on this machine "
+                                          "(not needed when board.items carry the files)"},
                                  "caption": {"type": "string", "description": "Caption for the owner, in their language; may be empty"},
-                                 "board": {"type": "object", "description": "Optional interactive checkbox tile picker sliced from a grid image (fonts, palettes, logos, photos, characters, UI) or grid video (animations, transitions): {cols, rows, title?, multi?, view? ('grid'|'slide' — use 'slide' or cols=1 for large full-width options), items: [{id, label}]}"}},
-                  "required": ["path"]}
+                                 "board": {"type": "object", "description": BOARD_SCHEMA_NOTE}}}
 
         @tool("send_file", "Show the owner a file from this machine in the session feed on the site: images and video "
               "right in the feed, anything else as a download. Up to 50 MB. The file is copied, the original can keep "
-              "changing. Pass optional `board` on any grid image or grid video (fonts, palettes, logos, photos, "
-              "characters, UI, animations) to turn cells into clickable selection tiles.", schema)
+              "changing. Several variants to compare (fonts, palettes, logos, photos, characters, UI, animations) — "
+              "pass `board` with one file per variant instead of `path`.", schema)
         async def send_file(args):
-            path = os.path.expanduser(str(args.get("path") or ""))
-            if not os.path.isabs(path):
-                path = os.path.join(self.row["cwd"], path)
             try:
-                info = await asyncio.to_thread(self.bridge.store_file, self.id, path)
+                ev, reply = await asyncio.to_thread(self.file_event, str(args.get("path") or ""),
+                                                    str(args.get("caption") or ""), args.get("board"))
             except (OSError, BridgeError) as e:
                 return {"content": [{"type": "text", "text": f"File not sent: {e}"}], "is_error": True}
-            info.pop("path", None)
-            ev = {"kind": "file", **info, "caption": str(args.get("caption") or "")[:1000]}
-            board = self._clean_board(args.get("board"))
-            if board:
-                ev["board"] = board
             self._event(ev)
-            return {"content": [{"type": "text", "text": f"The owner sees {info['name']} in the feed."}]}
+            return {"content": [{"type": "text", "text": reply}]}
 
         return send_file
 

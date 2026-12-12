@@ -565,19 +565,10 @@ def make_app(bridge: Bridge) -> web.Application:
                 info.pop("path", None)
                 return _json({"ok": True, **info})
             elif name == "sendfile":           # показать файл владельцу в ленте (stdio MCP send_file для ACP и Codex)
-                path = os.path.expanduser(str(body.get("path") or "").strip())
-                if not path:
-                    return _error("empty path")
-                if not os.path.isabs(path):
-                    path = os.path.join(session.row["cwd"], path)
-                info = await asyncio.to_thread(bridge.store_file, session.id, path)
-                info.pop("path", None)
-                ev = {"kind": "file", **info, "caption": str(body.get("caption") or "")[:1000]}
-                board = session._clean_board(body.get("board"))
-                if board:
-                    ev["board"] = board
+                ev, reply = await asyncio.to_thread(session.file_event, str(body.get("path") or ""),
+                                                    str(body.get("caption") or ""), body.get("board"))
                 session._event(ev)
-                return _json({"ok": True, **info})
+                return _json({"ok": True, "text": reply, **{k: ev[k] for k in ("fid", "name", "mime", "size") if k in ev}})
             elif name == "open":               # путь из ленты — открыть на этой машине (как двойной клик в Finder)
                 await open_local(session.row["cwd"], str(body.get("path") or ""), bool(body.get("reveal")))
             elif name == "handoff":

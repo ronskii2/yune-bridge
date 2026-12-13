@@ -504,6 +504,13 @@ def make_app(bridge: Bridge) -> web.Application:
                 return _json({"ok": True, "items": await bg_list(session.client) if session.client else [],
                               "agents": session.agents_public() if hasattr(session, "agents_public") else [],
                               "review": session.public()["review"]})
+            elif name == "bgstop" and isinstance(body.get("items"), list):   # несколько сразу + строка агенту
+                if not hasattr(session, "bg_stop_many"):
+                    return _error("this agent has no background tasks")
+                done = await session.bg_stop_many(body["items"])
+                if not done:
+                    return _error("no such background tasks in this session")
+                return _json({"ok": True, "stopped": done})
             elif name == "bgstop" and body.get("task"):     # задача агента (субагент, фоновый агент)
                 if not hasattr(session, "stop_agent") or not await session.stop_agent(str(body["task"])):
                     return _error("no such background agent in this session")

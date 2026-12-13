@@ -574,6 +574,50 @@ class Session:
         await self.client.stop_task(tid)
         return True
 
+    async def bg_stop_many(self, items: list) -> list[dict]:
+        """Owner stopped background tasks from the site: one click, several clicks within 3 s or «Stop all» — the site
+        sends them in one request. Kill them together and tell the agent once, before the kills: otherwise every kill
+        reaches it as «failed, exit code 144», it takes that for a crash and runs the command again (13.12.2026).
+        The note goes straight into the running turn (or starts one); the kill notifications land in the same turn."""
+        if not self.client:
+            return []
+        shells = {b["pid"]: b["cmd"] for b in await bg_list(self.client)}
+        plan: list[tuple[dict, str]] = []
+        for it in items[:20]:
+            if not isinstance(it, dict):
+                continue
+            if it.get("task"):
+                tid = str(it["task"])[:200]
+                if tid in self.agents:
+                    what = str((self.agents[tid] or {}).get("title") or "")[:200]
+                    plan.append(({"task": tid}, f"background agent {tid}" + (f" ({what})" if what else "")))
+                continue
+            try:
+                pid = int(it.get("pid"))
+            except (TypeError, ValueError):
+                continue
+            if pid in shells:
+                plan.append(({"pid": pid, "cmd": str(it.get("cmd") or shells[pid])[:200]},
+                             f"`{shells[pid][:300]}`"))
+        if not plan:
+            return []
+        note = ("The owner stopped these background tasks themselves from the site:\n"
+                + "\n".join(f"- {label}" for _x, label in plan)
+                + "\nThis is not a failure: do not restart them unless the owner asks. "
+                  "Their «failed / killed» notifications are expected.")
+        try:
+            await self.client.query(note)
+        except Exception as e:  # noqa: BLE001
+            log.info("[%s] bg stop note: %s", self.id, e)
+        jobs = [self.stop_agent(x["task"]) if "task" in x else bg_kill(self.client, x["pid"]) for x, _l in plan]
+        done = []
+        for (x, _l), ok in zip(plan, await asyncio.gather(*jobs, return_exceptions=True)):
+            if ok is True:
+                done.append(x)
+                if "pid" in x:
+                    self._event({"kind": "note", "code": "bg_killed", "text": x["cmd"]})
+        return done
+
     def public(self) -> dict:
         r = self.row
         # пустое название — пустым: подпись «Новая сессия» ставит сайт на языке витрины

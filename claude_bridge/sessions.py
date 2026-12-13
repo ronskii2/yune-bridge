@@ -939,6 +939,9 @@ class Session:
         async with self.lock:
             self.close_after_turn = False
             client, self.client = self.client, None
+            reader, self.reader = self.reader, None
+            if reader:
+                reader.cancel()
             for _kind, fut in self.pending.values():
                 if not fut.done():
                     fut.set_result(None)
@@ -947,9 +950,6 @@ class Session:
                     await client.disconnect()
                 except Exception as e:  # noqa: BLE001
                     log.info("[%s] disconnect: %s", self.id, e)
-            if self.reader:
-                self.reader.cancel()
-                self.reader = None
         self._set_status("idle")
         self._live({"kind": "session", "session": self.public()})
 
@@ -964,6 +964,8 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
+            if self.client is not client:
+                return
             log.warning("[%s] reader: %s", self.id, e)
             self._event({"kind": "error", "code": "process", "text": str(e)[:500]})
         if self.client is not client:       # закрыл close() — процесс гасит он; второй disconnect падал на None.returncode

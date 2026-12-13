@@ -94,6 +94,7 @@ class CodexSession(Session):
         self.stderr_tail: list[str] = []
         self.last_error: str | None = None
         self.limit_seen_turn = False
+        self.closing = False
 
     @property
     def client(self):                    # «живой процесс» для карточки и sweep: у Codex — идущий ход
@@ -106,6 +107,7 @@ class CodexSession(Session):
     # ── ход ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     async def _submit(self, text: str, images: list[str]) -> None:
+        self.closing = False
         if not self.row["claude_id"]:
             extra = (sessions.send_file_note(self.visual_boards) + "\n" if sessions.LOCAL_BRIDGE else "") + (
                 sessions.YUNE_NOTE + "\n" if sessions.YUNE_MCP else "")
@@ -122,9 +124,13 @@ class CodexSession(Session):
                 try:
                     await self._turn(text, images)
                 except Exception as e:  # noqa: BLE001
+                    if self.closing:
+                        return
                     log.exception("[%s] codex turn", self.id)
                     self._event({"kind": "error", "code": "start", "text": str(e)[:500]})
                     self._event({"kind": "result", "cost": 0, "ms": 0, "turns": 0, "error": True})
+            if self.closing:
+                return
             self._set_status("idle")
             self._live({"kind": "session", "session": self.public()})
         await self._after_turn()
@@ -201,7 +207,7 @@ class CodexSession(Session):
             code = await self.proc.wait()
             await err_task
             self.proc = None
-        if not done:
+        if not done and not self.closing:
             stopped = code in (-signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL, 130)
             if not stopped:
                 tail = "; ".join(self.stderr_tail[-3:])[:400]
@@ -324,7 +330,7 @@ class CodexSession(Session):
                 fut.set_result(None)
         await self._kill()
 
-    async def _kill(self) -> None:
+    async def _kill(self, silent: bool = False) -> None:
         self.queue.clear()
         proc = self.proc
         if not proc:
@@ -336,7 +342,8 @@ class CodexSession(Session):
                 os.killpg(proc.pid, signal.SIGINT)
         except (OSError, ProcessLookupError):
             return
-        self._event(dict(STOP_NOTE))
+        if not silent:
+            self._event(dict(STOP_NOTE))
         try:
             await asyncio.wait_for(proc.wait(), STOP_GRACE)
         except asyncio.TimeoutError:
@@ -349,10 +356,11 @@ class CodexSession(Session):
                 pass
 
     async def close(self) -> None:
-        await self._kill()
+        self.closing = True
         for _rid, (_kind, fut) in list(self.pending.items()):
             if not fut.done():
                 fut.set_result(None)
+        await self._kill(silent=True)
         self._set_status("idle")
 
     async def _apply_access(self) -> None:

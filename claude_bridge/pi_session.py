@@ -78,6 +78,7 @@ class PiSession(Session):
         self.limit_seen_turn = False
         self.stderr_tail: list[str] = []
         self.settled: asyncio.Event | None = None
+        self.closing = False
 
     @property
     def client(self):
@@ -144,7 +145,7 @@ class PiSession(Session):
                 if not fut.done():
                     fut.set_exception(BridgeError("pi exited" + (f": {tail}" if tail else "")))
             self.waiters.clear()
-            if self.turn:                            # процесс умер посреди хода
+            if self.turn and not self.closing:       # процесс умер посреди хода
                 self._error("pi exited" + (f": {tail}" if tail else ""))
                 self._settle(error=True)
 
@@ -157,6 +158,7 @@ class PiSession(Session):
     # ── ход ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     async def _submit(self, text: str, images: list[str]) -> None:
+        self.closing = False
         if not self.row["claude_id"]:
             text = codex_session.PREAMBLE.replace("{keys}", sessions.KEYS.strip()) + text
         self._set_status("running")
@@ -176,6 +178,8 @@ class PiSession(Session):
             if (res or {}).get("disposition") == "handled":
                 self._settle()
         except Exception as e:  # noqa: BLE001
+            if self.closing:
+                return
             sessions.log.exception("[%s] pi send", self.id)
             self._error(str(e) or type(e).__name__, start=True)
             self._settle(error=True)
@@ -327,6 +331,8 @@ class PiSession(Session):
         self._event(dict(codex_session.STOP_NOTE))
 
     async def close(self) -> None:
+        self.closing = True
+        self.turn = False
         proc = self.proc
         self.proc = None
         for _rid, (_kind, fut) in list(self.pending.items()):
@@ -345,7 +351,6 @@ class PiSession(Session):
                     proc.kill()
                 except (OSError, ProcessLookupError):
                     pass
-        self.turn = False
         self._set_status("idle")
 
     async def _apply_access(self) -> None:

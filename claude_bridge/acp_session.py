@@ -99,6 +99,7 @@ class AcpSession(Session):
         self.asked: set[str] = set()             # id вызовов-вопросов: их обновления в ленту не идут
         self.ask_calls: dict[str, list] = {}     # вызовы-вопросы хода, на которые не пришло elicitation
         self.late: asyncio.Task | None = None    # текст агента после конца хода (фоновая задача разбудила) — в ленту
+        self.closing = False
 
     @property
     def client(self):                    # «живой процесс» для карточки и sweep
@@ -272,6 +273,7 @@ class AcpSession(Session):
     # ── ход ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     async def _submit(self, text: str, images: list[str]) -> None:
+        self.closing = False
         if not self.row["claude_id"]:
             extra = (sessions.send_file_note(self.visual_boards) + "\n" if sessions.LOCAL_BRIDGE else "") + (
                 sessions.YUNE_NOTE + "\n" if sessions.YUNE_MCP else "")
@@ -289,16 +291,22 @@ class AcpSession(Session):
                     await self._ensure()
                     self._live({"kind": "session", "session": self.public()})
                     await self._turn(text)
+                    if self.closing:
+                        return
                     if self.said and not self.stopped:
                         # ACP не передаёт агенту слова к отказу — они уходят следующим сообщением
                         self.queue.append("\n".join(DENY_SAID.format(s) for s in self.said))
                     self.said = []
                 except Exception as e:  # noqa: BLE001
+                    if self.closing:
+                        return
                     sessions.log.exception("[%s] acp turn %s", self.id, self.agent)
                     self._error(_error_text(e), start=True)
                     self._event({"kind": "result", "cost": 0, "ms": 0, "turns": 0, "error": True})
                     if not (self.proc and self.proc.alive):
                         await self._shutdown()
+            if self.closing:
+                return
             self._set_status("idle")
             self._live({"kind": "session", "session": self.public()})
         await self._after_turn()
@@ -314,6 +322,8 @@ class AcpSession(Session):
         self.turn_started = time.monotonic()
         self._set_status("running")
         res = await self.proc.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]})
+        if self.closing:
+            return
         for tid, qs in self.ask_calls.items():            # вопрос инструментом без elicitation — карточка, ответ — ходом
             self.open_asks[tid] = qs
             self.ask_echo = self.ask_echo or qs[0]["question"]
@@ -622,10 +632,12 @@ class AcpSession(Session):
         await self._shutdown()                       # агент не остановился — гасим процесс, история — в load
 
     async def close(self) -> None:
-        await self._shutdown()
+        self.closing = True
+        self.queue.clear()
         for _rid, (_kind, fut) in list(self.pending.items()):
             if not fut.done():
                 fut.set_result(None)
+        await self._shutdown()
         self._set_status("idle")
 
     async def _apply_access(self) -> None:

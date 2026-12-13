@@ -313,11 +313,12 @@ class Tunnel:
                 log.info("bridge update to %s — after running turns end", build)
                 await update.wait_idle(self.bridge)
             log.info("updating bridge %s → %s (%s)", update.BUILD or "—", build, source or "site")
+            timeout = aiohttp.ClientTimeout(total=120, sock_connect=20, sock_read=30)
             if source == "github":                # к GitHub — без заголовков и адреса сайта
-                async with aiohttp.ClientSession() as s:
+                async with aiohttp.ClientSession(timeout=timeout) as s:
                     files, release = await update.fetch(self.cfg["site"], s, build, "github")
             else:
-                async with aiohttp.ClientSession(connector=connector(self.cfg), headers=HEADERS) as s:
+                async with aiohttp.ClientSession(connector=connector(self.cfg), headers=HEADERS, timeout=timeout) as s:
                     files, release = await update.fetch(self.cfg["site"], s, build, "site")
             if update.busy(self.bridge):          # пока качали архив, мог начаться новый ход — не рвём его
                 await self.send_status("waiting")
@@ -332,7 +333,8 @@ class Tunnel:
                 await self.ws.close()
         except Exception as e:  # noqa: BLE001 — старый мост цел и работает дальше; сайт покажет ошибку
             log.exception("bridge update")
-            await self.send_status("failed", str(e)[:300])
+            msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            await self.send_status("failed", msg[:300])
         finally:
             self.updating = None
 

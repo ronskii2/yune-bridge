@@ -30,7 +30,7 @@ import signal
 import sys
 import time
 
-from . import agents, sessions
+from . import agents, local_models, sessions
 from .sessions import BridgeError, Session, _trim, TRIM_RESULT, resets_from_text
 
 log = logging.getLogger("claude_bridge")
@@ -137,9 +137,12 @@ class CodexSession(Session):
         for path in images:
             argv += ["-i", path]
         argv += ["--json", *ACCESS_ARGS[self.access], "--skip-git-repo-check"]
-        if r["model"] and r["model"] != "default":
+        if local_models.is_local(r["model"]):
+            # локальная модель — встроенный провайдер Codex (ollama / lmstudio, как codex --oss), без облачного входа
+            argv += local_models.codex_args(r["model"])[0]
+        elif r["model"] and r["model"] != "default":
             argv += ["-m", r["model"]]
-        if r["effort"]:
+        if r["effort"] and not local_models.is_local(r["model"]):
             argv += ["-c", f'model_reasoning_effort="{r["effort"]}"']
         if sessions.LOCAL_BRIDGE:       # stdio MCP send_file: токен — из окружения, не в командной строке
             env_keys = list(sessions.lozhka_mcp_env(self.id))
@@ -169,6 +172,7 @@ class CodexSession(Session):
             await asyncio.to_thread(yune_plugin.sync_global, sessions.YUNE_MCP)
         if sessions.LOCAL_BRIDGE:
             extra_env.update(sessions.lozhka_mcp_env(self.id))
+        extra_env.update(local_models.codex_args(self.row["model"])[1])
         self.proc = await asyncio.create_subprocess_exec(
             *self._argv(images), cwd=self.row["cwd"], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024, start_new_session=os.name != "nt",

@@ -86,7 +86,7 @@ try:                                 # мост на ПК может стоят�
 except ImportError:  # pragma: no cover
     RateLimitEvent = None
 
-from . import agents, envfile, extension, outside, projects, rewind, yune_plugin
+from . import agents, envfile, extension, local_models, outside, projects, rewind, yune_plugin
 from . import rules as agent_rules
 
 warnings.filterwarnings("ignore", message="can_use_tool will not be invoked")
@@ -116,7 +116,11 @@ MAX_FILE = 50 * 1024 * 1024
 DEDUPE_MIN = 100 * 1024                           # мельче — одинаковые копии не ищем
 
 def _model_arg(model: str | None) -> str | None:
-    """Модель для Claude Code: его пункт default и пустая — не передаём (он берёт свою), остальное — как в его списке."""
+    """Модель для Claude Code: его пункт default и пустая — не передаём (он берёт свою), локальная («ollama:имя») — имя
+    на её сервере (адрес — окружением процесса, local_models.claude_env), остальное — как в его списке."""
+    local = local_models.parse(model)
+    if local:
+        return local[1]
     return model if model and model != "default" else None
 
 
@@ -507,6 +511,7 @@ class Session:
         self.stopped = False                # «Стоп» — очередь ждёт владельца, а не уходит сама
         self.turn_failed = False            # ход упал (ошибка, лимит) — очередь тоже ждёт
         self.close_after_turn = False       # закрыть процесс после хода (ошибка входа → перечитать коннекторы)
+        self.restart_after_turn = False     # модель сменилась на другой сервер (облако ↔ Ollama ↔ LM Studio) посреди хода
         self.compacted = False              # в ходе было сжатие контекста (compact_boundary)
         self.auto_resume = False            # ход запущен автопродолжением: снова лимит — ждём следующего окна
         self.limit_reset: float | None = None
@@ -846,8 +851,12 @@ class Session:
 
     def _options(self) -> ClaudeAgentOptions:
         r = self.row
+        # локальная модель (Ollama, LM Studio): тот же Claude Code с адресом API локального сервера, без облачного входа;
+        # мышление — как решит сервер модели (adaptive и уровни — параметры облачного API)
+        local = local_models.is_local(r["model"])
         return ClaudeAgentOptions(
-            cli_path=CLI, cwd=r["cwd"], model=_model_arg(r["model"]), effort=r["effort"] or None,
+            cli_path=CLI, cwd=r["cwd"], model=_model_arg(r["model"]), effort=None if local else r["effort"] or None,
+            env=local_models.claude_env(r["model"]),
             permission_mode=self._sdk_mode(), can_use_tool=self._can_use_tool,
             # режим доступа — на каждом вызове инструмента (меняется посреди сессии без перезапуска процесса)
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[self._pre_tool])]},
@@ -859,7 +868,7 @@ class Session:
             include_partial_messages=True, setting_sources=["user", "project", "local"],
             system_prompt={"type": "preset", "preset": "claude_code", "append": append_prompt(self.visual_boards)},
             # мышление — скрытым: на сайт его не шлём, сводку (по-английски) незачем и получать (15.11.2026)
-            thinking={"type": "adaptive", "display": "omitted"},
+            thinking=None if local else {"type": "adaptive", "display": "omitted"},
             # строка потока больше 1 МБ (снимок экрана в ответе инструмента) роняла чтение по умолчанию (14.11.2026)
             max_buffer_size=64 * 1024 * 1024,
             # Claude в Chrome (переключатель машины в окне лимитов, владелец 20.11.2026): без флага сессия Chrome не видит,
@@ -1028,7 +1037,8 @@ class Session:
             self.live = ""
             if msg.session_id and msg.session_id != self.row["claude_id"]:
                 self.bridge.update(self.id, claude_id=msg.session_id)
-            cost = msg.total_cost_usd or 0.0
+            # локальная модель бесплатна: Claude Code считает её ход по ценам облака незнакомой модели
+            cost = 0.0 if local_models.is_local(self.row["model"]) else msg.total_cost_usd or 0.0
             # ход из одного /compact (0 шагов): Claude Code ещё отдаёт размер и кэш прежнего контекста — сайт снова звал
             # «Сжать 66k», автосжатие ждало старый срок. Сжатого ещё нет ни в кэше, ни в замере — до следующего хода пусто.
             # Сжатие посреди хода (контекст кончился) — после него были запросы, замер верный
@@ -1127,9 +1137,12 @@ class Session:
         """Ход закончился: без ошибки и «Стоп» — отложенные сообщения уходят одним следующим сообщением."""
         failed, self.turn_failed = self.turn_failed, False
         close, self.close_after_turn = self.close_after_turn, False
+        restart, self.restart_after_turn = self.restart_after_turn, False
         if close and self.client and self.status == "idle" and not self.pending:
             log.info("[%s] auth error — closing process so next turn reloads sign-in and connectors", self.id)
             await self.close()
+        elif restart and self.client and self.status == "idle" and not self.pending:
+            await self.close()              # модель на другом сервере — следующий ход поднимет процесс с её окружением
         if failed or self.stopped:
             return
         self.auto_resume = False
@@ -1878,6 +1891,7 @@ class Session:
     async def configure(self, model: str | None, effort: str | None) -> None:
         """Модель и уровень — из списка Claude Code (agents.models). Уровня, которого у новой модели нет, не передаём."""
         changes = {}
+        old_model = self.row["model"]
         if model and model != self.row["model"]:
             if not agents.valid_model("claude", model):
                 raise BridgeError("no such model")
@@ -1891,10 +1905,13 @@ class Session:
             changes["effort"] = ""
         if not changes:
             return
+        moved = "model" in changes and local_models.provider(target) != local_models.provider(old_model)
         self.bridge.update(self.id, **changes)
         if self.client:
-            if "effort" in changes and self.status == "idle":
-                await self.close()          # effort — параметр запуска: следующий ход поднимет процесс с новым
+            if ("effort" in changes or moved) and self.status == "idle":
+                await self.close()          # effort и сервер модели — параметры запуска: следующий ход поднимет новый процесс
+            elif moved:
+                self.restart_after_turn = True      # посреди хода процесс не трогаем — новый с конца хода
             elif "model" in changes:
                 await self.client.set_model(_model_arg(target))
         name = next((m["name"] for m in agents.models("claude") if m["id"] == self.row["model"]), self.row["model"])

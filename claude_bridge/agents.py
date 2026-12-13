@@ -37,6 +37,8 @@ try:
 except ImportError:
     pty = None
 
+from . import local_models
+
 log = logging.getLogger("claude_bridge")
 
 HOME = os.path.expanduser("~")
@@ -204,10 +206,18 @@ def remember_pi_models(found: list) -> None:
                            if isinstance(m, dict) and m.get("provider") and m.get("id")])
 
 
+# Локальные модели (Ollama, LM Studio — local_models.py) — в списке Claude Code и Codex: сами CLI умеют ходить в них.
+# Облачного входа нет, а локальные есть — в списке только локальные (облачные не заработали бы)
+LOCAL_AGENTS = ("claude", "codex")
+_signed: dict[str, bool] = {}           # облачный вход Claude Code / Codex по последней проверке (status)
+
+
 def models(agent: str) -> list[dict]:
-    if agent == "codex":
-        return codex_models()
-    return [dict(m) for m in _models.get(agent) or []]
+    base = codex_models() if agent == "codex" else [dict(m) for m in _models.get(agent) or []]
+    if agent not in LOCAL_AGENTS:
+        return base
+    local = local_models.models()
+    return local if local and _signed.get(agent) is False else base + local
 
 
 def efforts(agent: str, model: str | None) -> list[str]:
@@ -218,6 +228,8 @@ def efforts(agent: str, model: str | None) -> list[str]:
 def defaults(agent: str) -> tuple[str, str]:
     """Модель и уровень новой сессии — то, что агент берёт сам: Claude Code — свой пункт default и effortLevel из его
     settings.json, Codex — config.toml, ACP — текущая модель из session/new. Пусто — не передаём, агент решит сам."""
+    if agent in LOCAL_AGENTS and _signed.get(agent) is False and local_models.models():
+        return local_models.models()[0]["id"], ""
     if agent == "codex":
         return codex_defaults()
     if agent == "claude":
@@ -312,6 +324,27 @@ def acp_env(agent: str) -> dict | None:
 
 
 _probed: dict[str, tuple[bool, str]] = {}
+_probed_at: dict[str, float] = {}
+_reprobing: dict[str, asyncio.Task] = {}
+# Список моделей агента ACP / Pi — из проверки (session/new, get_available_models). Раз в PROBE_TTL — заново в фоне:
+# модель, скачанная в Ollama или добавленная в настройки агента, появляется без «Проверить» и перезапуска моста
+PROBE_TTL = 300
+
+
+def _probe_stale(agent: str) -> None:
+    """Проверка устарела — повторить в фоне (карточка отвечает прежними данными, не ждёт до PROBE_TIMEOUT)."""
+    if time.monotonic() - _probed_at.get(agent, 0) < PROBE_TTL or agent in _reprobing:
+        return
+
+    async def run():
+        try:
+            await (pi_probe() if agent == "pi" else acp_probe(agent))
+            _status.pop(agent, None)
+        except Exception:  # noqa: BLE001
+            log.exception("re-probe %s", agent)
+        finally:
+            _reprobing.pop(agent, None)
+    _reprobing[agent] = asyncio.create_task(run())
 
 
 async def acp_probe(agent: str) -> tuple[bool, str]:
@@ -334,6 +367,7 @@ async def acp_probe(agent: str) -> tuple[bool, str]:
     finally:
         await proc.close()
     _probed[agent] = state
+    _probed_at[agent] = time.monotonic()
     return state
 
 
@@ -365,6 +399,7 @@ async def pi_probe() -> tuple[bool, str]:
                 found = (msg.get("data") or {}).get("models") or []
                 remember_pi_models(found)
                 _probed["pi"] = (bool(found), "")
+                _probed_at["pi"] = time.monotonic()
                 return _probed["pi"]
     except asyncio.TimeoutError:
         pass
@@ -375,6 +410,7 @@ async def pi_probe() -> tuple[bool, str]:
             pass
         await proc.wait()
     _probed["pi"] = (False, "")
+    _probed_at["pi"] = time.monotonic()
     return _probed["pi"]
 
 
@@ -382,6 +418,7 @@ def note_login(agent: str, ok: bool) -> None:
     """Сессия ACP или Pi увидела, вошёл ли агент (session/new прошёл или упал на входе) — запомнить без новой проверки."""
     if (agent in ACP and agent != "gemini") or agent == "pi":
         _probed[agent] = (ok, "")
+        _probed_at[agent] = time.monotonic()
         _status.pop(agent, None)
 
 
@@ -516,10 +553,14 @@ async def status(agent: str, fresh: bool = False) -> dict:
         elif info["installed"] and agent == "pi":
             if fresh or agent not in _probed:
                 await pi_probe()
+            else:
+                _probe_stale(agent)
             info["logged_in"], info["account"] = _probed.get(agent, (False, ""))
         elif info["installed"] and agent in ACP:
             if fresh or agent not in _probed:
                 await acp_probe(agent)
+            else:
+                _probe_stale(agent)
             info["logged_in"], info["account"] = _probed.get(agent, (False, ""))
             if info["account"] and not info["logged_in"]:
                 info["account"] = ""            # текст ошибки проверки — в журнал моста, не в карточку
@@ -529,8 +570,18 @@ async def status(agent: str, fresh: bool = False) -> dict:
             info["logged_in"] = code == 0 and "logged in" in out.lower() and "not logged" not in out.lower()
             info["account"] = ("ChatGPT subscription" if "chatgpt" in out.lower()
                                else API_KEY if "api key" in out.lower() else "")
+        if agent in LOCAL_AGENTS and info["installed"]:
+            _signed[agent] = info["logged_in"]
         _status[agent] = (time.monotonic(), info)
         info = dict(info)
+    if agent in LOCAL_AGENTS:
+        # logged_in — «готов к работе» (по нему сайт пускает в сессии): облачный вход или локальные модели;
+        # signed_in — облачный вход (кнопки «Войти» / «Войти заново»), local — найденные серверы моделей
+        info["signed_in"] = info["logged_in"]
+        await local_models.scan(fresh)
+        found = local_models.providers() if info["installed"] else []
+        info["local"] = found
+        info["logged_in"] = info["signed_in"] or bool(found)
     model, effort = defaults(agent)
     levels = efforts(agent, model)
     info.update(models=models(agent), efforts=levels, default_model=model, default_effort=effort if effort in levels else "",
@@ -555,6 +606,11 @@ def machine() -> dict:
     except OSError:
         pretty = platform.platform()
     return {"host": socket.gethostname(), "os": os_id, "os_name": pretty}
+
+
+def _signed_now(info: dict) -> bool:
+    """Вход в облако агента (у Claude Code и Codex logged_in — ещё и локальные модели)."""
+    return bool(info.get("signed_in", info.get("logged_in")))
 
 
 # ── вход в агента ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -594,7 +650,7 @@ class Login:
         if pty is None or self.agent not in SITE_LOGIN:
             raise AgentError("Sign in on this machine in the terminal: " + {"claude": "claude auth login", "codex": "codex login --device-auth", "pi": "pi → /login"}.get(
                 self.agent, (ACP.get(self.agent) or {}).get("login") or self.agent))
-        if not force and (await status(self.agent, fresh=True))["logged_in"]:
+        if not force and _signed_now(await status(self.agent, fresh=True)):
             raise AgentError("Already signed in — signing in again needs confirmation: the current sign-in will be erased")
         self.state, self.url, self.code, self.error, self.output = "starting", "", "", "", ""
         self.needs_code = self.agent in ("claude", "gemini", "antigravity")
@@ -693,8 +749,7 @@ class Login:
             if self.state != "cancelled":
                 ok = code == 0 or self.agent == "gemini"      # Gemini CLI гасим сами, когда вход уже записан
                 if ok:
-                    fresh = await status(self.agent, fresh=True)
-                    ok = fresh["logged_in"]
+                    ok = _signed_now(await status(self.agent, fresh=True))
                 self.state = "done" if ok else "failed"
                 if not ok and not self.error:
                     tail = [ln for ln in ANSI.sub("", self.output).splitlines() if ln.strip()][-1:]

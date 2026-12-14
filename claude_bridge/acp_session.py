@@ -119,10 +119,18 @@ class AcpSession(Session):
             qs = self.open_asks.pop(rid)
             answers = sessions.match_answers(qs, value or {})
             self._event({"kind": "answer", "rid": rid, "answers": answers})
+            self._live({"kind": "session", "session": self.public()})
             pairs = "\n".join(f"- {q}\n  → {a}" for q, a in answers.items())
             asyncio.create_task(self._answer(ASK_PROMPT.format(pairs=pairs)))
             return
         super().resolve(rid, kind, value)
+
+    async def answer_question(self, rid: str, answers: dict[str, str], fids: list[str] | None = None,
+                              answer: dict | None = None) -> bool:
+        if rid in self.open_asks:
+            self.resolve(rid, "question", answers)
+            return False
+        return await super().answer_question(rid, answers, fids, answer)
 
     async def _answer(self, text: str) -> None:
         """Ответ с карточки — агенту новым ходом, вместе с отложенными сообщениями (их — в ленту, как обычно)."""

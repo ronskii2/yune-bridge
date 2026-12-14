@@ -1221,9 +1221,10 @@ class Session:
         try:
             return await fut
         finally:
-            self.pending.pop(rid, None)
-            self._set_status("running" if self.client else "idle")
-            self._live({"kind": "session", "session": self.public()})
+            had = self.pending.pop(rid, None) is not None
+            if had or self.status == "waiting":
+                self._set_status("running" if self.client else "idle")
+                self._live({"kind": "session", "session": self.public()})
 
     # Ключ через MCP Yune (request_secret): вызов агента короткий (клиенты MCP рвут его на минуте), карточка живёт дольше —
     # повторный вызов с тем же именем и файлом ждёт её же. Агент закончил ход — сохранённый ключ будит сессию.
@@ -1265,10 +1266,11 @@ class Session:
         try:
             value = await fut
         finally:
-            self.pending.pop(rid, None)
-            if self.status == "waiting":        # ход мог уже кончиться (idle) — тогда не трогаем
-                self._set_status("running")
-            self._live({"kind": "session", "session": self.public()})
+            had = self.pending.pop(rid, None) is not None
+            if had or self.status == "waiting":
+                if self.status == "waiting":        # ход мог уже кончиться (idle) — тогда не трогаем
+                    self._set_status("running")
+                self._live({"kind": "session", "session": self.public()})
         if value is None:
             result = {"state": "declined", "path": path}
         else:
@@ -1433,6 +1435,10 @@ class Session:
         entry = self.pending.get(rid)
         if not entry or entry[0] != kind:
             raise BridgeError("this question is already closed")
+        self.pending.pop(rid, None)
+        if not self.pending and self.status == "waiting":
+            self._set_status("running" if self.client else "idle")
+        self._live({"kind": "session", "session": self.public()})
         if not entry[1].done():
             entry[1].set_result(value)
 
@@ -1443,6 +1449,10 @@ class Session:
         (True: приложенные файлы уже включены в этот ход)."""
         entry = self.pending.get(rid)
         if entry and entry[0] == "question":
+            self.pending.pop(rid, None)
+            if not self.pending and self.status == "waiting":
+                self._set_status("running" if self.client else "idle")
+            self._live({"kind": "session", "session": self.public()})
             if not entry[1].done():
                 entry[1].set_result(answers)
             return False

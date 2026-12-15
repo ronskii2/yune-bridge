@@ -129,10 +129,14 @@ mv "$TMP/x/claude_bridge" "$TMP/x/requirements.txt" .
 if [ "$SOURCE" = "github" ]; then          # дальше мост обновляется только релизами GitHub (update.pinned)
   mkdir -p "$HOME/.yune-bridge" && echo github > "$HOME/.yune-bridge/update-source"
 fi
-[ -d .venv ] || "$PY" -m venv .venv
+# Пересоздаём .venv, если старое битое (перенос с Intel на Apple Silicon, удалённый Python после brew upgrade и т. п.)
+if ! ( py_ok .venv/bin/python && .venv/bin/python -m pip --version ) >/dev/null 2>&1; then
+  rm -rf .venv
+  "$PY" -m venv .venv
+fi
 # Пакеты — с PyPI без настроек pip человека: чужой индекс в pip.conf (pypi.ngc.nvidia.com и т. п.), который не открывается,
 # вешал установку на повторах. Не вышло — ещё раз по его настройкам (своё зеркало, прокси)
-pipi() { .venv/bin/pip install -q --isolated --index-url https://pypi.org/simple --retries 2 --timeout 20 "$@" || .venv/bin/pip install -q "$@"; }
+pipi() { .venv/bin/python -m pip install -q --isolated --index-url https://pypi.org/simple --retries 2 --timeout 20 "$@" || .venv/bin/python -m pip install -q "$@"; }
 pipi --upgrade pip >/dev/null
 pipi -r requirements.txt
 

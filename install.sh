@@ -41,14 +41,48 @@ msg() {
 }
 REPO="https://github.com/ronskii2/yune-bridge"
 APP="$HOME/.yune-bridge-app"
-PY="${PYTHON:-python3}"
-
-if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+# На Apple Silicon после переноса с Intel в PATH раньше /usr/bin может лежать x86_64-бинарь (/opt/local/bin/curl и т. п.):
+# zsh пропускает его при Bad CPU type, а /bin/sh падает. Ищем первый реально запускаемый python3 и curl.
+py_ok() { ( "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' ) >/dev/null 2>&1; }
+if [ -n "${PYTHON:-}" ]; then
+  PY="$PYTHON"
+else
+  PY=""
+  if py_ok python3; then
+    PY="python3"
+  else
+    _oldifs="$IFS"; IFS=:
+    for _d in $PATH /opt/homebrew/bin /usr/local/bin /usr/bin /Library/Frameworks/Python.framework/Versions/Current/bin; do
+      [ -n "$_d" ] || continue
+      if [ -x "$_d/python3" ] && py_ok "$_d/python3"; then
+        PY="$_d/python3"
+        break
+      fi
+    done
+    IFS="$_oldifs"
+  fi
+fi
+if [ -z "$PY" ] || ! py_ok "$PY"; then
   msg python >&2
   exit 1
 fi
 command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || \
   msg noagent
+
+CURL=""
+if ( curl --version ) >/dev/null 2>&1; then
+  CURL="curl"
+else
+  _oldifs="$IFS"; IFS=:
+  for _d in $PATH /usr/bin /bin /opt/homebrew/bin /usr/local/bin; do
+    [ -n "$_d" ] || continue
+    if [ -x "$_d/curl" ] && ( "$_d/curl" --version ) >/dev/null 2>&1; then
+      CURL="$_d/curl"
+      break
+    fi
+  done
+  IFS="$_oldifs"
+fi
 
 if [ "$SOURCE" = "github" ]; then
   if [ -n "$BUILD" ]; then ZIP="$REPO/releases/download/$BUILD/yune-bridge.zip"
@@ -62,7 +96,14 @@ cd "$APP"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 msg download "$ZIP"
-curl -fsSL "$ZIP" -o "$TMP/bridge.zip"
+if [ -n "$CURL" ]; then
+  "$CURL" -fsSL "$ZIP" -o "$TMP/bridge.zip"
+else
+  "$PY" - "$ZIP" "$TMP/bridge.zip" <<'PY'
+import sys, urllib.request
+urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
+PY
+fi
 # хеш содержимого считает сам установщик (тот же алгоритм, что update.build_of) — не код из архива; не сошлось — стоп
 "$PY" - "$TMP/bridge.zip" "$TMP/x" "$BUILD" <<'PY'
 import hashlib, sys, zipfile

@@ -1179,8 +1179,20 @@ class Session:
         lead = RESUME if (self.limit_reset or auto) else RETRY
         await self._flush([q for q in self.outbox if not q.get("hold")], lead=lead)
 
+    async def _sync_branch(self) -> None:
+        """Если агент переключил ветку (git checkout / git switch) — обновляем ветку сессии и шапку."""
+        if self.row.get("project") == "server" or not self.row.get("cwd"):
+            return
+        try:
+            br = await asyncio.to_thread(projects.current_branch, self.row["cwd"])
+        except Exception:  # noqa: BLE001
+            return
+        if br and br != self.row.get("branch"):
+            self.bridge.update(self.id, branch=br)
+
     async def _after_turn(self) -> None:
-        """Ход закончился: без ошибки и «Стоп» — отложенные сообщения уходят одним следующим сообщением."""
+        """Ход закончился: синхронизируем ветку; без ошибки и «Стоп» — отложенные сообщения уходят одним следующим сообщением."""
+        await self._sync_branch()
         failed, self.turn_failed = self.turn_failed, False
         close, self.close_after_turn = self.close_after_turn, False
         restart, self.restart_after_turn = self.restart_after_turn, False
@@ -1512,7 +1524,11 @@ class Session:
         if self.row.get("snoozed"):
             self.bridge.update(self.id, snoozed=0)          # написал в отложенную — снова в работе
         if not self.row["title"]:
-            title = " ".join(text.split())[:70] or files[0]["name"]
+            compact = " ".join(text.split())
+            if len(compact) > 15:
+                title = (compact[:15].rstrip(" ,.;:—-") or compact[:15]) + "…"
+            else:
+                title = compact or files[0]["name"]
             self.bridge.update(self.id, title=title)
         item = {"qid": uuid.uuid4().hex[:12], "ts": time.time(), "text": text, "files": [f["fid"] for f in files],
                 "files_info": [{k: f[k] for k in ("fid", "name", "mime", "size")} for f in files], "answer": answer}
@@ -2012,7 +2028,7 @@ class Bridge:
         self.db.execute(f"UPDATE sessions SET {cols} WHERE id = ?", (*fields.values(), sid))
         if sid in self.sessions:
             self.sessions[sid].row.update(fields)
-            if set(fields) & {"title", "model", "effort", "resume_at", "access", "cache_at"}:
+            if set(fields) & {"title", "model", "effort", "resume_at", "access", "cache_at", "branch"}:
                 self.publish({"kind": "session", "session": self.sessions[sid].public()})
 
     def add_event(self, sid: str, data: dict) -> dict:

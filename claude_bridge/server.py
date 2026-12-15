@@ -408,12 +408,24 @@ def make_app(bridge: Bridge) -> web.Application:
             card = await asyncio.to_thread(projects.resolve, project)
             if not card:
                 raise BridgeError("no such project")
-            branch, tree = str(body.get("branch") or "").strip() or None, None
+            branch = str(body.get("branch") or "").strip() or None
+            branch_auto = bool(body.get("branch_auto"))
+            branch_new = bool(body.get("branch_new")) or branch_auto
+            if branch_auto and not branch:
+                branch = "task-" + time.strftime("%m%d-%H%M")
+            tree = None
             if branch:                          # другая или новая ветка — своя папка worktree; git — не в цикле событий
                 try:
-                    tree = await asyncio.to_thread(projects.branch_dir, project, branch, bool(body.get("branch_new")))
+                    tree = await asyncio.to_thread(projects.branch_dir, project, branch, branch_new)
                 except ValueError as e:
-                    raise BridgeError(str(e)) from None
+                    if branch_auto and "already exists" in str(e):
+                        branch = f"{branch}-{os.urandom(2).hex()}"
+                        try:
+                            tree = await asyncio.to_thread(projects.branch_dir, project, branch, True)
+                        except ValueError as e2:
+                            raise BridgeError(str(e2)) from None
+                    else:
+                        raise BridgeError(str(e)) from None
             session = bridge.create(project, body.get("model"), body.get("effort"), str(body.get("agent") or "claude"),
                                     intro=device_note(body.get("device")), access=body.get("access"),
                                     rules=body.get("rules") if isinstance(body.get("rules"), dict) else None,
@@ -558,6 +570,18 @@ def make_app(bridge: Bridge) -> web.Application:
                     return _error("empty title")
                 if body.get("if_title") is None or session.row["title"] == str(body["if_title"]):
                     bridge.update(session.id, title=title)
+            elif name == "branchrename":
+                target = str(body.get("branch") or "").strip()
+                if_branch = str(body.get("if_branch") or "").strip() or None
+                if not target:
+                    return _error("empty branch")
+                try:
+                    renamed = await asyncio.to_thread(projects.rename_branch, session.row["cwd"], target, if_branch)
+                except ValueError as e:
+                    return _error(str(e), 400)
+                if renamed and renamed != session.row.get("branch"):
+                    bridge.update(session.id, branch=renamed)
+                return _json({"ok": True, "branch": renamed, "session": session.public()})
             elif name == "settings":
                 await session.configure(body.get("model"), body.get("effort"))
                 if body.get("access"):
@@ -589,7 +613,11 @@ def make_app(bridge: Bridge) -> web.Application:
                 return _json({"ok": True, "session": fresh.public(), "from": session.public()})
             elif name == "gitstatus":
                 try:
-                    return _json(await asyncio.to_thread(local_tools.ws_git_status, session.row["cwd"]))
+                    res = await asyncio.to_thread(local_tools.ws_git_status, session.row["cwd"])
+                    br = str(res.get("branch") or "").strip()
+                    if br and br != "HEAD" and session.row.get("project") != "server" and br != session.row.get("branch"):
+                        bridge.update(session.id, branch=br)
+                    return _json(res)
                 except local_tools.ToolPathError as e:
                     return _error(str(e), 400)
             elif name == "gitdiff":
@@ -601,13 +629,15 @@ def make_app(bridge: Bridge) -> web.Application:
             elif name == "gitop":
                 try:
                     paths = body.get("paths") if isinstance(body.get("paths"), list) else None
-                    return _json(await asyncio.to_thread(
+                    res = await asyncio.to_thread(
                         local_tools.ws_git_op, session.row["cwd"], str(body.get("op") or ""),
                         message=str(body.get("message") or ""),
                         paths=[str(p) for p in paths] if paths else None,
                         title=str(body.get("title") or ""),
                         body=str(body.get("body") or ""),
-                    ))
+                    )
+                    await session._sync_branch()
+                    return _json(res)
                 except local_tools.ToolPathError as e:
                     return _error(str(e), 400)
             elif name == "files":

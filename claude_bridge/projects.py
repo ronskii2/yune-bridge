@@ -671,6 +671,48 @@ def branch_dir(project: str, branch: str, new: bool = False, start: str | None =
     return target
 
 
+def current_branch(path: str) -> str | None:
+    """Текущая ветка git в папке (или worktree); не git или detached HEAD — None."""
+    if not path or not os.path.isdir(path):
+        return None
+    name = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+    return name if name and name != "HEAD" else None
+
+
+def rename_branch(cwd: str, new_name: str, if_branch: str | None = None) -> str:
+    """Переименовать локальную ветку в cwd (для авто-нейминга новой ветки).
+    Если ветка уже сменилась (if_branch) или успела получить upstream — не трогаем и возвращаем текущую."""
+    cur = current_branch(cwd)
+    if not cur:
+        raise ValueError("not on a git branch")
+    if if_branch and cur != if_branch:
+        return cur
+    if _git(cwd, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"):
+        return cur
+    name = (new_name or "").strip()
+    try:
+        bad = not name or name.startswith("-") or subprocess.run(
+            ["git", "check-ref-format", "--branch", name], capture_output=True, timeout=5).returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        bad = True
+    if bad:
+        raise ValueError("bad branch name")
+    if name == cur:
+        return cur
+    target, n = name, 2
+    while _git(cwd, "rev-parse", "--verify", "--quiet", "refs/heads/" + target) and n <= 20:
+        target, n = f"{name}-{n}", n + 1
+    if _git(cwd, "rev-parse", "--verify", "--quiet", "refs/heads/" + target):
+        raise ValueError("branch already exists")
+    try:
+        r = subprocess.run(["git", "-C", cwd, "branch", "-m", cur, target], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError("git branch rename failed: " + str(e)[:200]) from None
+    if r.returncode:
+        raise ValueError("git branch rename failed: " + ((r.stderr or r.stdout).strip()[:300] or str(r.returncode)))
+    return target
+
+
 def resolve(project: str) -> dict | None:
     """id проекта из карточки → карточка; чужой путь не принимаем (только из списка)."""
     if project == "server":

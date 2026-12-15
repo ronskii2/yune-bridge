@@ -8,6 +8,11 @@ or your phone.
 
 This repository is the complete source of the bridge that Yune installs and updates. Nothing else runs on your machine.
 
+- **Website:** [https://yune.jp](https://yune.jp) (¥0 connection fee, no monthly subscription)
+- **Feedback & Questions:** [GitHub Discussions](https://github.com/ronskii2/yune-bridge/discussions) · `support@yune.jp`
+
+> **日本語概要:** `yune-bridge` は、手元の Mac・Linux・Windows で動く **Claude Code / Codex / ACP エージェント** を、ブラウザやスマートフォン（[Yune](https://yune.jp)）から安全に操作・管理するためのオープンソース軽量ブリッジです。接続料 ¥0・アウトバウンド接続のみ・ハイブリッド耐量子 TLS（`X25519MLKEM768`）・SLH-DSA（FIPS 205）署名付きリリース・`.yune/agents.json` 台帳＆権限フック（`PreToolUse`）・日次脆弱性チェックに対応しています。ご意見・バグ報告は [GitHub Discussions](https://github.com/ronskii2/yune-bridge/discussions) または `support@yune.jp` までお寄せください。
+
 ## How it works
 
 - **Outgoing connection only.** The bridge opens one WebSocket to Yune (`/api/connections/link`) and keeps it alive.
@@ -59,6 +64,17 @@ ACP agents ask the bridge before edits and commands (`session/request_permission
 mode: Full — allow, Auto — allow edits, ask you for commands and deletions, Ask — ask you, Read only — reject.
 
 Only connect machines and projects you are comfortable an agent working in.
+
+## Agent registry, per-agent permissions & scheduled runs
+
+- **Project agent registry (`registry.py`).** Scans projects for `.yune/agents.json`, detects unregistered LLM/SDK/HTTP calls in code, and reads `systemd` timers / `cron` jobs so you can see every AI agent and schedule on the machine in one place.
+- **Server-held agent permissions (`rules.py`).** Managed Claude Code agents created in Yune receive explicit file (`read` / `write` / `deny`) and command (`self` / `ask` / `no`) rules enforced on every tool call inside the bridge `PreToolUse` hook. Default deny patterns block `.env`, `.env.*`, `**/*.key`, `**/*.pem`, `~/.ssh/**`, `~/.aws/**`, `~/.config/gcloud/**`, and `~/.yune-bridge/**`; the default `guarded` preset requires approval for `git push`, `git reset --hard`, `rm -rf`, `docker`, and `systemctl`, and denies `sudo`. Because rules live on Yune rather than inside the repository, an agent cannot edit or expand its own permissions. *(Note: per-action `PreToolUse` rules apply to Claude Code; Codex uses its built-in sandbox modes.)*
+- **Scheduled execution.** Managed agents can run on demand or on an hourly / daily / weekday / weekly schedule in your timezone, with an audit log of runs and denied actions.
+
+## Security & daily CVE audit
+
+- **Machine posture & CVE matching.** The bridge collects local package/Docker metadata and network exposure (open ports, SSH config, post-quantum TLS/SSH readiness) so Yune can match installed software against OSV, CISA KEV, Ubuntu USN, and `oss-security` advisories daily — alerting only when a newly published vulnerability affects software actually installed on your machine.
+- **Hybrid post-quantum transport.** Outbound connections to `yune.jp` negotiate hybrid post-quantum TLS (`X25519MLKEM768`) where supported by the system OpenSSL.
 
 ## Install
 
@@ -142,6 +158,14 @@ it from `raw.githubusercontent.com` as shown above.
 | `host_dir`   | optional folder with a local extension module `host.py` (see `claude_bridge/extension.py`) |
 
 Logs: `~/.yune-bridge/bridge.log` (macOS), `journalctl --user -u yune-bridge` (Linux).
+
+## Feedback & Discussions
+
+Have feedback, a bug report, a security review, or a feature request?
+
+- Open a thread in [GitHub Discussions](https://github.com/ronskii2/yune-bridge/discussions) (English or Japanese)
+- File an issue in [Issues](https://github.com/ronskii2/yune-bridge/issues)
+- Email `support@yune.jp`
 
 ## License
 

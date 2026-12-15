@@ -587,6 +587,52 @@ def make_app(bridge: Bridge) -> web.Application:
             elif name == "handoff":
                 fresh = bridge.handoff(session.id, str(body.get("agent") or ""), body.get("model"), body.get("effort"))
                 return _json({"ok": True, "session": fresh.public(), "from": session.public()})
+            elif name == "gitstatus":
+                try:
+                    return _json(await asyncio.to_thread(local_tools.ws_git_status, session.row["cwd"]))
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
+            elif name == "gitdiff":
+                try:
+                    return _json(await asyncio.to_thread(local_tools.ws_git_diff, session.row["cwd"],
+                                                         str(body.get("path") or "") or None))
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
+            elif name == "gitop":
+                try:
+                    paths = body.get("paths") if isinstance(body.get("paths"), list) else None
+                    return _json(await asyncio.to_thread(
+                        local_tools.ws_git_op, session.row["cwd"], str(body.get("op") or ""),
+                        message=str(body.get("message") or ""),
+                        paths=[str(p) for p in paths] if paths else None,
+                        title=str(body.get("title") or ""),
+                        body=str(body.get("body") or ""),
+                    ))
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
+            elif name == "files":
+                try:
+                    return _json(await asyncio.to_thread(
+                        local_tools.ws_files, session.row["cwd"],
+                        str(body.get("dir") or ""), str(body.get("query") or ""),
+                    ))
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
+            elif name == "fileread":
+                try:
+                    return _json(await asyncio.to_thread(
+                        local_tools.ws_file_read, session.row["cwd"],
+                        str(body.get("path") or ""), int(body.get("offset") or 1), int(body.get("limit") or 300),
+                    ))
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
+            elif name == "termexec":
+                try:
+                    return _json(await local_tools.ws_term_exec(
+                        session.row["cwd"], str(body.get("cmd") or ""), int(body.get("timeout") or 30),
+                    ))
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
             else:
                 return _error("unknown action", 404)
         except BridgeError as e:

@@ -712,3 +712,519 @@ def fs_put_file(project: str, path: str, data: bytes) -> dict:
         raise ToolPathError("target path is a directory")
     _atomic_write(real, data)
     return {"ok": True, "path": _short(real, root), "bytes": len(data)}
+
+
+# ── session workspace: git changes, file browser, quick terminal ───────────────────────────────────────────────
+
+WS_DIFF_MAX_BYTES = 96 * 1024
+WS_DIFF_MAX_LINES = 1800
+WS_FILE_MAX_LINES = 500
+WS_FILES_MAX = 300
+WS_SEARCH_MAX = 80
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _ws_root(cwd: str) -> str:
+    real = os.path.realpath(os.path.expanduser(cwd or ""))
+    if not real or not os.path.isdir(real):
+        raise ToolPathError("workspace folder not found")
+    return real
+
+
+def _ws_resolve(cwd: str, rel_path: str, *, allow_dir: bool = False) -> tuple[str, str]:
+    root = _ws_root(cwd)
+    rel = (rel_path or "").strip().replace("\\", "/")
+    if not rel or rel == ".":
+        if not allow_dir:
+            raise ToolPathError("empty path")
+        return root, ""
+    if os.path.isabs(rel):
+        raise ToolPathError("path must be relative to workspace")
+    real = os.path.realpath(os.path.join(root, rel))
+    if not _under(real, root):
+        raise ToolPathError("path escapes workspace")
+    for part in _SENSITIVE_PARTS:
+        if part in real:
+            raise ToolPathError("access to sensitive path is blocked")
+    norm = os.path.relpath(real, root).replace("\\", "/")
+    return real, "" if norm == "." else norm
+
+
+def _git_run(cwd: str, args: list[str], timeout: int = 15) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except FileNotFoundError:
+        return 127, "", "git not installed"
+    except subprocess.TimeoutExpired:
+        return 124, "", "git command timed out"
+
+
+def _git_toplevel(cwd: str) -> str | None:
+    code, out, _ = _git_run(cwd, ["rev-parse", "--show-toplevel"], timeout=5)
+    if code != 0 or not out.strip():
+        return None
+    return os.path.realpath(out.strip())
+
+
+def _parse_porcelain(out: str) -> tuple[str, str, int, int, list[dict]]:
+    branch, upstream, ahead, behind = "", "", 0, 0
+    files: list[dict] = []
+    for raw in out.splitlines():
+        if raw.startswith("## "):
+            hdr = raw[3:].strip()
+            if hdr.startswith("No commits yet on "):
+                branch = hdr[len("No commits yet on "):].strip()
+            elif hdr.startswith("HEAD "):
+                branch = "HEAD"
+            else:
+                m = re.match(r"^([^\s.]+)(?:\.\.\.([^\s\[]+))?(?:\s+\[(.+)\])?", hdr)
+                if m:
+                    branch = m.group(1) or ""
+                    upstream = m.group(2) or ""
+                    meta = m.group(3) or ""
+                    ma = re.search(r"ahead (\d+)", meta)
+                    mb = re.search(r"behind (\d+)", meta)
+                    if ma:
+                        ahead = int(ma.group(1))
+                    if mb:
+                        behind = int(mb.group(1))
+            continue
+        if len(raw) < 4:
+            continue
+        x, y = raw[0], raw[1]
+        path = raw[3:]
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        if path.startswith('"') and path.endswith('"'):
+            path = path[1:-1]
+        if x == "?" and y == "?":
+            st = "U"
+        elif x == "A" or y == "A":
+            st = "A"
+        elif x == "D" or y == "D":
+            st = "D"
+        elif x == "R" or y == "R":
+            st = "R"
+        else:
+            st = "M"
+        files.append({
+            "path": path.replace("\\", "/"),
+            "status": st,
+            "staged": x not in (" ", "?"),
+            "unstaged": y != " ",
+            "add": 0,
+            "del": 0,
+        })
+    return branch, upstream, ahead, behind, files
+
+
+def _numstat_map(cwd: str, cached: bool) -> dict[str, tuple[int, int]]:
+    args = ["diff", "--numstat"] + (["--cached"] if cached else [])
+    code, out, _ = _git_run(cwd, args, timeout=10)
+    if code != 0:
+        return {}
+    res: dict[str, tuple[int, int]] = {}
+    for line in out.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        a, d, p = parts
+        add = int(a) if a.isdigit() else 0
+        dl = int(d) if d.isdigit() else 0
+        p = p.replace("\\", "/")
+        prev = res.get(p, (0, 0))
+        res[p] = (prev[0] + add, prev[1] + dl)
+    return res
+
+
+def _count_text_lines(path: str, limit: int = 2000) -> int:
+    try:
+        if os.path.getsize(path) > 512 * 1024:
+            return 0
+        with open(path, "rb") as f:
+            head = f.read(4096)
+            if b"\x00" in head:
+                return 0
+            data = head + f.read(512 * 1024)
+        return min(limit, data.count(b"\n") + (0 if not data or data.endswith(b"\n") else 1))
+    except OSError:
+        return 0
+
+
+def ws_git_status(cwd: str) -> dict:
+    root = _ws_root(cwd)
+    top = _git_toplevel(root)
+    if not top:
+        return {"ok": True, "is_git": False, "branch": "", "upstream": "", "ahead": 0, "behind": 0,
+                "files": [], "total_add": 0, "total_del": 0}
+    code, out, err = _git_run(top, ["status", "--porcelain=v1", "-b", "-uall"], timeout=10)
+    if code != 0:
+        raise ToolPathError(err.strip() or "git status failed")
+    branch, upstream, ahead, behind, files = _parse_porcelain(out)
+    ns_work = _numstat_map(top, False)
+    ns_idx = _numstat_map(top, True)
+    total_add = 0
+    total_del = 0
+    untracked_counted = 0
+    for f in files[:300]:
+        p = f["path"]
+        w = ns_work.get(p, (0, 0))
+        c = ns_idx.get(p, (0, 0))
+        add = w[0] + c[0]
+        dl = w[1] + c[1]
+        if f["status"] == "U" and add == 0 and untracked_counted < 40:
+            untracked_counted += 1
+            add = _count_text_lines(os.path.join(top, p))
+        f["add"] = add
+        f["del"] = dl
+        total_add += add
+        total_del += dl
+    return {
+        "ok": True,
+        "is_git": True,
+        "branch": branch,
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
+        "files": files[:300],
+        "truncated": len(files) > 300,
+        "total_add": total_add,
+        "total_del": total_del,
+    }
+
+
+def _parse_unified_diff(raw: str, max_lines: int = WS_DIFF_MAX_LINES) -> tuple[list[dict], bool]:
+    files: list[dict] = []
+    cur: dict | None = None
+    hunk: dict | None = None
+    old_ln = 0
+    new_ln = 0
+    total_lines = 0
+    truncated = False
+    for line in raw.splitlines():
+        if line.startswith("diff --git "):
+            if cur:
+                files.append(cur)
+            m = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+            path = (m.group(2) if m else line[11:]).strip().strip('"')
+            cur = {"path": path, "add": 0, "del": 0, "binary": False, "truncated": False, "hunks": []}
+            hunk = None
+            continue
+        if cur is None:
+            continue
+        if line.startswith("Binary files ") or line == "GIT binary patch":
+            cur["binary"] = True
+            continue
+        if line.startswith("--- ") or line.startswith("+++ ") or line.startswith("index ") or line.startswith("new file") or line.startswith("deleted file") or line.startswith("old mode") or line.startswith("new mode") or line.startswith("rename "):
+            continue
+        hm = _HUNK_RE.match(line)
+        if hm:
+            old_ln = int(hm.group(1))
+            new_ln = int(hm.group(2))
+            hunk = {"header": line, "lines": []}
+            cur["hunks"].append(hunk)
+            continue
+        if hunk is None:
+            continue
+        if total_lines >= max_lines:
+            cur["truncated"] = True
+            truncated = True
+            break
+        if line.startswith("+"):
+            hunk["lines"].append({"kind": "add", "old": None, "new": new_ln, "text": line[1:]})
+            new_ln += 1
+            cur["add"] += 1
+            total_lines += 1
+        elif line.startswith("-"):
+            hunk["lines"].append({"kind": "del", "old": old_ln, "new": None, "text": line[1:]})
+            old_ln += 1
+            cur["del"] += 1
+            total_lines += 1
+        elif line.startswith(" "):
+            hunk["lines"].append({"kind": "ctx", "old": old_ln, "new": new_ln, "text": line[1:]})
+            old_ln += 1
+            new_ln += 1
+            total_lines += 1
+    if cur:
+        files.append(cur)
+    return files, truncated
+
+
+def ws_git_diff(cwd: str, rel_path: str | None = None) -> dict:
+    root = _ws_root(cwd)
+    top = _git_toplevel(root)
+    if not top:
+        return {"ok": True, "is_git": False, "files": [], "truncated": False}
+    target_rel = None
+    if rel_path:
+        real, target_rel = _ws_resolve(top, rel_path)
+    # Check if HEAD exists; on fresh repos without commits fall back to `git diff`
+    has_head = _git_run(top, ["rev-parse", "--verify", "HEAD"], timeout=5)[0] == 0
+    args = ["diff", "--no-color", "-U3"] + (["HEAD"] if has_head else [])
+    if target_rel:
+        args += ["--", target_rel]
+    code, out, err = _git_run(top, args, timeout=15)
+    if code != 0:
+        raise ToolPathError(err.strip() or "git diff failed")
+    truncated = False
+    if len(out) > WS_DIFF_MAX_BYTES:
+        out = out[:WS_DIFF_MAX_BYTES]
+        truncated = True
+    files, lines_cut = _parse_unified_diff(out)
+    truncated = truncated or lines_cut
+    # If a specific untracked file was requested and produced empty diff, synthesize pure "+" hunk
+    if target_rel and not files:
+        real = os.path.join(top, target_rel)
+        if os.path.isfile(real):
+            try:
+                with open(real, "rb") as f:
+                    sample = f.read(4096)
+                if b"\x00" in sample:
+                    files.append({"path": target_rel, "add": 0, "del": 0, "binary": True, "truncated": False, "hunks": []})
+                else:
+                    with open(real, "r", encoding="utf-8", errors="replace") as f:
+                        all_lines = f.read(WS_DIFF_MAX_BYTES).splitlines()
+                    cut = len(all_lines) > 400
+                    shown = all_lines[:400]
+                    files.append({
+                        "path": target_rel,
+                        "add": len(shown),
+                        "del": 0,
+                        "binary": False,
+                        "truncated": cut,
+                        "hunks": [{"header": f"@@ -0,0 +1,{len(shown)} @@",
+                                   "lines": [{"kind": "add", "old": None, "new": i + 1, "text": l} for i, l in enumerate(shown)]}],
+                    })
+            except OSError:
+                pass
+    return {"ok": True, "is_git": True, "files": files, "truncated": truncated}
+
+
+def ws_git_op(cwd: str, op: str, *, message: str = "", paths: list[str] | None = None,
+              title: str = "", body: str = "") -> dict:
+    root = _ws_root(cwd)
+    top = _git_toplevel(root)
+    if not top:
+        raise ToolPathError("not a git repository")
+    op = (op or "").strip().lower()
+    if op == "commit":
+        msg = (message or "").strip()[:500]
+        if not msg:
+            raise ToolPathError("commit message is required")
+        if paths:
+            clean_paths = [_ws_resolve(top, p)[1] for p in paths[:200] if p]
+            code, _, err = _git_run(top, ["add", "--", *clean_paths], timeout=20)
+        else:
+            code, _, err = _git_run(top, ["add", "-A"], timeout=20)
+        if code != 0:
+            raise ToolPathError(err.strip() or "git add failed")
+        code, out, err = _git_run(top, ["commit", "-m", msg], timeout=30)
+        if code != 0:
+            raise ToolPathError((err or out).strip() or "git commit failed")
+        _, sha, _ = _git_run(top, ["rev-parse", "--short", "HEAD"], timeout=5)
+        return {"ok": True, "op": "commit", "commit": sha.strip(), "output": (out or err).strip()[:2000]}
+    if op == "push":
+        code, out, err = _git_run(top, ["push"], timeout=60)
+        if code != 0 and "no upstream branch" in (err + out).lower():
+            code, out, err = _git_run(top, ["push", "-u", "origin", "HEAD"], timeout=60)
+        if code != 0:
+            raise ToolPathError((err or out).strip() or "git push failed")
+        return {"ok": True, "op": "push", "output": (out or err).strip()[:2000]}
+    if op == "pr":
+        if not shutil.which("gh"):
+            raise ToolPathError("GitHub CLI (gh) is not installed on this machine")
+        cmd = ["gh", "pr", "create"]
+        t = (title or "").strip()[:200]
+        b = (body or "").strip()[:4000]
+        if t:
+            cmd += ["--title", t, "--body", b]
+        else:
+            cmd += ["--fill"]
+        try:
+            res = subprocess.run(cmd, cwd=top, stdin=subprocess.DEVNULL, capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=45)
+        except subprocess.TimeoutExpired:
+            raise ToolPathError("gh pr create timed out")
+        text = (res.stdout or "") + "\n" + (res.stderr or "")
+        if res.returncode != 0:
+            raise ToolPathError(text.strip()[:1200] or "gh pr create failed")
+        m = re.search(r"https?://\S+", text)
+        return {"ok": True, "op": "pr", "url": m.group(0) if m else "", "output": text.strip()[:2000]}
+    raise ToolPathError("unsupported git operation")
+
+
+def ws_files(cwd: str, rel_dir: str = "", query: str = "") -> dict:
+    root = _ws_root(cwd)
+    target, norm_dir = _ws_resolve(root, rel_dir, allow_dir=True)
+    if not os.path.isdir(target):
+        raise ToolPathError("directory not found")
+    # Fast git status overlay so modified/untracked files show M/A/U markers
+    git_map: dict[str, str] = {}
+    top = _git_toplevel(root)
+    if top:
+        code, out, _ = _git_run(top, ["status", "--porcelain=v1", "-uall"], timeout=5)
+        if code == 0:
+            _, _, _, _, gfiles = _parse_porcelain(out)
+            for gf in gfiles:
+                full = os.path.realpath(os.path.join(top, gf["path"]))
+                if _under(full, root):
+                    git_map[os.path.relpath(full, root).replace("\\", "/")] = gf["status"]
+    q = (query or "").strip().lower()
+    entries: list[dict] = []
+    if q:
+        seen = 0
+        for dp, dnames, fnames in os.walk(root):
+            dnames[:] = sorted(d for d in dnames if d not in SKIP_DIRS)
+            for fn in sorted(fnames):
+                seen += 1
+                if seen > 15000 or len(entries) >= WS_SEARCH_MAX:
+                    break
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, root).replace("\\", "/")
+                if q in rel.lower():
+                    try:
+                        sz = os.path.getsize(full)
+                    except OSError:
+                        sz = 0
+                    entries.append({
+                        "name": fn,
+                        "path": rel,
+                        "dir": os.path.dirname(rel),
+                        "is_dir": False,
+                        "size": sz,
+                        "git": git_map.get(rel, ""),
+                    })
+            if seen > 15000 or len(entries) >= WS_SEARCH_MAX:
+                break
+        return {"ok": True, "dir": norm_dir, "query": query.strip(), "entries": entries, "truncated": len(entries) >= WS_SEARCH_MAX}
+    dirs: list[dict] = []
+    files: list[dict] = []
+    try:
+        with os.scandir(target) as it:
+            for de in it:
+                if de.name in (".git", "__pycache__"):
+                    continue
+                try:
+                    is_d = de.is_dir(follow_symlinks=False)
+                    sz = 0 if is_d else de.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+                rel = f"{norm_dir}/{de.name}" if norm_dir else de.name
+                row = {"name": de.name, "path": rel, "is_dir": is_d, "size": sz, "git": git_map.get(rel, "")}
+                (dirs if is_d else files).append(row)
+    except OSError as e:
+        raise ToolPathError(str(e))
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    combined = dirs + files
+    return {"ok": True, "dir": norm_dir, "query": "", "entries": combined[:WS_FILES_MAX], "truncated": len(combined) > WS_FILES_MAX}
+
+
+def ws_file_read(cwd: str, rel_path: str, offset: int = 1, limit: int = 300) -> dict:
+    real, norm = _ws_resolve(cwd, rel_path)
+    if not os.path.isfile(real):
+        raise ToolPathError("file not found")
+    size = os.path.getsize(real)
+    with open(real, "rb") as f:
+        sample = f.read(4096)
+    if b"\x00" in sample:
+        return {"ok": True, "path": norm, "binary": True, "size": size, "lines": [], "total_lines": 0, "truncated": False}
+    off = max(1, int(offset or 1))
+    lim = max(1, min(WS_FILE_MAX_LINES, int(limit or 300)))
+    lines: list[dict] = []
+    total = 0
+    truncated = False
+    with open(real, "r", encoding="utf-8", errors="replace") as f:
+        for idx, raw in enumerate(f, start=1):
+            total = idx
+            if idx < off:
+                continue
+            if len(lines) < lim:
+                lines.append({"ln": idx, "text": raw.rstrip("\r\n")})
+            else:
+                truncated = True
+    return {
+        "ok": True,
+        "path": norm,
+        "binary": False,
+        "size": size,
+        "offset": off,
+        "limit": lim,
+        "total_lines": total,
+        "truncated": truncated,
+        "lines": lines,
+    }
+
+
+async def ws_term_exec(cwd: str, cmd: str, timeout: int = 30) -> dict:
+    root = _ws_root(cwd)
+    cmd = (cmd or "").strip()
+    if not cmd:
+        raise ToolPathError("empty command")
+    if len(cmd) > 4000:
+        raise ToolPathError("command is too long")
+    timeout = max(1, min(60, int(timeout or 30)))
+    t0 = time.monotonic()
+    kwargs: dict = {"cwd": root, "stdin": asyncio.subprocess.DEVNULL,
+                    "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.STDOUT}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = await asyncio.create_subprocess_exec(*_shell_argv(cmd), **kwargs)
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    chunks: list[str] = []
+    size = 0
+    timed_out = False
+
+    async def reader() -> None:
+        nonlocal size
+        assert proc.stdout is not None
+        while True:
+            buf = await proc.stdout.read(8192)
+            if not buf:
+                break
+            text = dec.decode(buf)
+            chunks.append(text)
+            size += len(text)
+            while size > EXEC_MAX_BYTES * 4 and len(chunks) > 2:
+                size -= len(chunks.pop(1))
+        tail = dec.decode(b"", final=True)
+        if tail:
+            chunks.append(tail)
+
+    try:
+        await asyncio.wait_for(asyncio.gather(reader(), proc.wait()), timeout=timeout)
+    except asyncio.TimeoutError:
+        timed_out = True
+        _kill_proc(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            try:
+                if os.name == "nt":
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    raw = "".join(chunks)
+    out, truncated = _clip(raw, EXEC_MAX_BYTES)
+    code = proc.returncode if not timed_out else -1
+    return {
+        "ok": True,
+        "cmd": cmd,
+        "code": code,
+        "timed_out": timed_out,
+        "secs": round(time.monotonic() - t0, 2),
+        "truncated": truncated,
+        "output": out,
+    }

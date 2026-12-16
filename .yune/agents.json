@@ -3,7 +3,7 @@
   "gateways": [],
   "agents": [
     {"id": "bridge-sessions", "name": "Сессии агентов на машине", "purpose": "Открывает с сайта Yune сессии Claude Code, Codex, Antigravity и других агентов на этой машине и ведёт их.",
-     "model": "модель выбранного агента", "files": ["claude_bridge/sessions.py", "claude_bridge/agents.py", "claude_bridge/acp.py"],
+     "model": "модель выбранного агента", "files": ["claude_bridge/sessions.py", "claude_bridge/agents.py", "claude_bridge/acp.py", "claude_bridge/local_models.py"],
      "trigger": "user", "schedule": "", "timer": ""}
   ],
   "ignore": [

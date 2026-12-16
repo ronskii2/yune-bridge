@@ -52,6 +52,13 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/ronskii2/yune-bridge/main/install.ps1 | iex
 ```
 
+Or via package managers (PyPI / npm):
+
+```sh
+uvx yune install        # or: pip install yune && yune install
+npx yune-sh install     # or: npm i -g yune-sh && yune install
+```
+
 The installer downloads the signed release archive from this repository, **verifies its SHA-256 content hash and SLH-DSA signature** before installing, creates a virtualenv in `~/.yune-bridge-app`, pairs the machine with a one-time code, and enables autostart (`launchd`, `systemd --user`, or Windows Task Scheduler). Python 3.11+ is required. Yune's one-liner (`curl -fsSL https://yune.jp/connect/install | sh`) runs the same script.
 
 Manual run from a git checkout:

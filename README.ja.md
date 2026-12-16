@@ -50,6 +50,13 @@ Windows（PowerShell）:
 irm https://raw.githubusercontent.com/ronskii2/yune-bridge/main/install.ps1 | iex
 ```
 
+パッケージマネージャ（PyPI / npm）からの導入:
+
+```sh
+uvx yune install        # または: pip install yune && yune install
+npx yune-sh install     # または: npm i -g yune-sh && yune install
+```
+
 インストーラーはこのリポジトリのリリースアーカイブを取得し、**内容の SHA-256 ハッシュと SLH-DSA 署名を検証**したうえで `~/.yune-bridge-app` に仮想環境を構築します。ワンタイムコードでマシンをペアリングし、自動起動（`launchd` / `systemd --user` / Windows タスクスケジューラ）を登録します。Python 3.11 以上が必要です。`curl -fsSL https://yune.jp/connect/install | sh` も同一スクリプトを実行します。
 
 git チェックアウトからの手動起動:

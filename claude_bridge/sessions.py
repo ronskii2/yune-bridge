@@ -496,6 +496,7 @@ class Session:
         self.row = row
         self.id = row["id"]
         self.client: ClaudeSDKClient | None = None
+        self.proc_cost = 0.0            # total_cost_usd Claude Code — накопительный за процесс; ход = разница
         self.reader: asyncio.Task | None = None
         self.lock = asyncio.Lock()
         self.status = "idle"
@@ -934,6 +935,7 @@ class Session:
             await client.connect()
             agents.remember_claude(((await client.get_server_info()) or {}).get("models") or [])
             self.client = client
+            self.proc_cost = 0.0
             self.reader = asyncio.create_task(self._read(client))
             self._live({"kind": "session", "session": self.public()})
 
@@ -1085,8 +1087,13 @@ class Session:
             self.live = ""
             if msg.session_id and msg.session_id != self.row["claude_id"]:
                 self.bridge.update(self.id, claude_id=msg.session_id)
+            # total_cost_usd — сумма за весь процесс Claude Code (0.53 → 5.04 → 5.43), не за ход: прежде её прибавляли
+            # к стоимости сессии на каждом ходе. Ход — разница с прошлым итогом (меньше — процесс новый)
+            total = msg.total_cost_usd or 0.0
+            turn_cost = total - self.proc_cost if total >= self.proc_cost else total
+            self.proc_cost = total
             # локальная модель бесплатна: Claude Code считает её ход по ценам облака незнакомой модели
-            cost = 0.0 if local_models.is_local(self.row["model"]) else msg.total_cost_usd or 0.0
+            cost = 0.0 if local_models.is_local(self.row["model"]) else turn_cost
             # ход из одного /compact (0 шагов): Claude Code ещё отдаёт размер и кэш прежнего контекста — сайт снова звал
             # «Сжать 66k», автосжатие ждало старый срок. Сжатого ещё нет ни в кэше, ни в замере — до следующего хода пусто.
             # Сжатие посреди хода (контекст кончился) — после него были запросы, замер верный
@@ -1095,7 +1102,7 @@ class Session:
             cache = {"cache_at": None, "context": None, "ctx_tokens": None} if compacted else _cache_fields(msg.usage, self.row)
             self.bridge.update(self.id, cost=(self.row["cost"] or 0) + cost, **cache)
             reason = getattr(msg, "terminal_reason", None) or ""
-            self._event({"kind": "result", "cost": cost, "ms": msg.duration_ms, "turns": msg.num_turns,
+            self._event({"kind": "result", "cost": cost, "cum": total, "ms": msg.duration_ms, "turns": msg.num_turns,
                          "error": bool(msg.is_error), "errors": (msg.errors or [])[:5],
                          "status": getattr(msg, "api_error_status", None),
                          "stopped": reason.startswith("aborted") or None})

@@ -426,6 +426,22 @@ def make_app(bridge: Bridge) -> web.Application:
                             raise BridgeError(str(e2)) from None
                     else:
                         raise BridgeError(str(e)) from None
+            handoff_pack = body.get("handoff_pack") if isinstance(body.get("handoff_pack"), dict) else None
+            if handoff_pack:
+                patch_result = None
+                git_pack = handoff_pack.get("git") if isinstance(handoff_pack.get("git"), dict) else None
+                if git_pack and (git_pack.get("patch") or git_pack.get("untracked")):
+                    target_cwd = tree or card["path"]
+                    patch_result = await asyncio.to_thread(
+                        local_tools.ws_git_apply_patch, target_cwd,
+                        str(git_pack.get("patch") or ""), git_pack.get("untracked"),
+                    )
+                session = bridge.handoff_receive(
+                    project, str(body.get("agent") or "claude"), handoff_pack,
+                    model=body.get("model"), effort=body.get("effort"),
+                    branch=branch, cwd=tree, patch_result=patch_result,
+                )
+                return _json({"ok": True, "session": session.public(), "patch": patch_result})
             session = bridge.create(project, body.get("model"), body.get("effort"), str(body.get("agent") or "claude"),
                                     intro=device_note(body.get("device")), access=body.get("access"),
                                     rules=body.get("rules") if isinstance(body.get("rules"), dict) else None,
@@ -611,6 +627,19 @@ def make_app(bridge: Bridge) -> web.Application:
             elif name == "handoff":
                 fresh = bridge.handoff(session.id, str(body.get("agent") or ""), body.get("model"), body.get("effort"))
                 return _json({"ok": True, "session": fresh.public(), "from": session.public()})
+            elif name == "handoffpack":
+                pack = await asyncio.to_thread(bridge.handoff_pack, session.id)
+                return _json({"ok": True, "pack": pack})
+            elif name == "handoffnote":
+                to_machine = str(body.get("machine_name") or body.get("machine") or "")[:80]
+                to_agent = str(body.get("agent") or "")[:40]
+                to_sid = str(body.get("to") or "")[:24]
+                to_title = str(body.get("title") or session.row.get("title") or "")[:120]
+                bridge.add_event(session.id, {
+                    "kind": "note", "code": "continued", "agent": f"{to_agent} ({to_machine})".strip(),
+                    "title": to_title, "text": f"Transferred to {to_machine}: “{to_title}”", "to": to_sid,
+                })
+                return _json({"ok": True, "session": session.public()})
             elif name == "gitstatus":
                 try:
                     res = await asyncio.to_thread(local_tools.ws_git_status, session.row["cwd"])
@@ -656,6 +685,23 @@ def make_app(bridge: Bridge) -> web.Application:
                     ))
                 except local_tools.ToolPathError as e:
                     return _error(str(e), 400)
+            elif name == "filewrite":
+                try:
+                    res = await asyncio.to_thread(
+                        local_tools.ws_file_write, session.row["cwd"],
+                        str(body.get("path") or ""), str(body.get("content") if body.get("content") is not None else ""),
+                    )
+                    return _json(res)
+                except local_tools.ToolPathError as e:
+                    return _error(str(e), 400)
+            elif name == "termstate":
+                return _json(session.term_state(clear=bool(body.get("clear"))))
+            elif name == "termstart":
+                return _json(await session.term_start(str(body.get("cmd") or "") or None))
+            elif name == "terminput":
+                return _json(await session.term_input(str(body.get("data") or ""), str(body.get("ctrl") or "")))
+            elif name == "termkill":
+                return _json(await session.term_kill())
             elif name == "termexec":
                 try:
                     return _json(await local_tools.ws_term_exec(

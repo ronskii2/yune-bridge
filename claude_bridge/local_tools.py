@@ -1017,18 +1017,69 @@ def ws_git_op(cwd: str, op: str, *, message: str = "", paths: list[str] | None =
     if not top:
         raise ToolPathError("not a git repository")
     op = (op or "").strip().lower()
+    if op == "stage":
+        if paths:
+            clean_paths = [_ws_resolve(top, p)[1] for p in paths[:200] if p]
+            if not clean_paths:
+                raise ToolPathError("no paths to stage")
+            code, _, err = _git_run(top, ["add", "--", *clean_paths], timeout=20)
+        else:
+            code, _, err = _git_run(top, ["add", "-A"], timeout=20)
+        if code != 0:
+            raise ToolPathError(err.strip() or "git add failed")
+        return {"ok": True, "op": "stage"}
+    if op == "unstage":
+        clean_paths = [_ws_resolve(top, p)[1] for p in (paths or [])[:200] if p]
+        has_head = _git_run(top, ["rev-parse", "--verify", "HEAD"], timeout=5)[0] == 0
+        if has_head:
+            args = ["reset", "HEAD", "--", *clean_paths] if clean_paths else ["reset", "HEAD"]
+        else:
+            args = ["rm", "--cached", "-r", "--", *clean_paths] if clean_paths else ["rm", "--cached", "-r", "."]
+        code, _, err = _git_run(top, args, timeout=20)
+        if code != 0:
+            raise ToolPathError(err.strip() or "git unstage failed")
+        return {"ok": True, "op": "unstage"}
+    if op == "discard":
+        clean_paths = [_ws_resolve(top, p)[1] for p in (paths or [])[:100] if p]
+        if not clean_paths:
+            raise ToolPathError("paths are required for discard")
+        has_head = _git_run(top, ["rev-parse", "--verify", "HEAD"], timeout=5)[0] == 0
+        for rel in clean_paths:
+            if rel == ".git" or rel.startswith(".git/"):
+                raise ToolPathError("cannot discard .git")
+            real = os.path.join(top, rel)
+            tracked = _git_run(top, ["ls-files", "--error-unmatch", "--", rel], timeout=5)[0] == 0
+            if tracked:
+                if has_head:
+                    _git_run(top, ["reset", "HEAD", "--", rel], timeout=10)
+                    code, _, err = _git_run(top, ["checkout", "HEAD", "--", rel], timeout=15)
+                else:
+                    code, _, err = _git_run(top, ["rm", "-f", "--", rel], timeout=15)
+                if code != 0:
+                    raise ToolPathError(err.strip() or f"git discard failed for {rel}")
+            else:
+                if os.path.isdir(real) and not os.path.islink(real):
+                    shutil.rmtree(real)
+                elif os.path.lexists(real):
+                    os.unlink(real)
+        return {"ok": True, "op": "discard", "paths": clean_paths}
     if op == "commit":
         msg = (message or "").strip()[:500]
         if not msg:
             raise ToolPathError("commit message is required")
         if paths:
             clean_paths = [_ws_resolve(top, p)[1] for p in paths[:200] if p]
+            if not clean_paths:
+                raise ToolPathError("no files selected")
             code, _, err = _git_run(top, ["add", "--", *clean_paths], timeout=20)
+            if code != 0:
+                raise ToolPathError(err.strip() or "git add failed")
+            code, out, err = _git_run(top, ["commit", "-m", msg, "--", *clean_paths], timeout=30)
         else:
             code, _, err = _git_run(top, ["add", "-A"], timeout=20)
-        if code != 0:
-            raise ToolPathError(err.strip() or "git add failed")
-        code, out, err = _git_run(top, ["commit", "-m", msg], timeout=30)
+            if code != 0:
+                raise ToolPathError(err.strip() or "git add failed")
+            code, out, err = _git_run(top, ["commit", "-m", msg], timeout=30)
         if code != 0:
             raise ToolPathError((err or out).strip() or "git commit failed")
         _, sha, _ = _git_run(top, ["rev-parse", "--short", "HEAD"], timeout=5)
@@ -1164,6 +1215,155 @@ def ws_file_read(cwd: str, rel_path: str, offset: int = 1, limit: int = 300) -> 
         "truncated": truncated,
         "lines": lines,
     }
+
+
+WS_WRITE_MAX_BYTES = 1_000_000
+
+
+def ws_file_write(cwd: str, rel_path: str, content: str) -> dict:
+    """Атомарная запись текстового файла внутри рабочей папки сессии (быстрый редактор в Files)."""
+    real, norm = _ws_resolve(cwd, rel_path)
+    if norm == ".git" or norm.startswith(".git/"):
+        raise ToolPathError("cannot edit files inside .git")
+    raw = str(content if content is not None else "").encode("utf-8")
+    if len(raw) > WS_WRITE_MAX_BYTES:
+        raise ToolPathError("file is too large (max 1 MB)")
+    parent = os.path.dirname(real)
+    if not os.path.isdir(parent):
+        raise ToolPathError("parent directory does not exist")
+    tmp = f"{real}.yune-tmp-{os.getpid()}-{os.urandom(3).hex()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, real)
+    except OSError as e:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise ToolPathError(str(e)) from None
+    lines_n = raw.count(b"\n") + (0 if not raw or raw.endswith(b"\n") else 1)
+    return {"ok": True, "path": norm, "size": len(raw), "lines": lines_n}
+
+
+_SECRET_FILE_RE = re.compile(r"(^|/)\.env(\.|$)|\.(pem|key|p12|pfx|jks|kdbx)$", re.I)
+WS_PATCH_MAX_BYTES = 200_000
+WS_UNTRACKED_MAX_FILES = 10
+WS_UNTRACKED_MAX_FILE = 32_000
+WS_UNTRACKED_MAX_TOTAL = 128_000
+
+
+def ws_git_export_patch(cwd: str) -> dict:
+    """Экспорт незакоммиченных изменений (git diff HEAD + безопасные текстовые untracked-файлы) для cross-machine handoff."""
+    root = _ws_root(cwd)
+    top = _git_toplevel(root)
+    if not top:
+        return {"is_git": False, "branch": "", "remote_url": "", "head": "", "patch": "", "untracked": [], "skipped": []}
+    _, branch, _ = _git_run(top, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5)
+    _, remote_url, _ = _git_run(top, ["remote", "get-url", "origin"], timeout=5)
+    _, head, _ = _git_run(top, ["rev-parse", "--short", "HEAD"], timeout=5)
+    has_head = bool(head.strip())
+    args = ["diff", "--no-color"] + (["HEAD"] if has_head else [])
+    code, diff_out, _ = _git_run(top, args, timeout=15)
+    patch = diff_out if code == 0 else ""
+    truncated = False
+    if len(patch.encode("utf-8", errors="replace")) > WS_PATCH_MAX_BYTES:
+        patch = patch[:WS_PATCH_MAX_BYTES]
+        truncated = True
+    untracked: list[dict] = []
+    skipped: list[str] = []
+    total_u = 0
+    st_code, st_out, _ = _git_run(top, ["status", "--porcelain=v1", "-uall"], timeout=10)
+    if st_code == 0:
+        _, _, _, _, files = _parse_porcelain(st_out)
+        for f in files:
+            if f["status"] != "U":
+                continue
+            rel = f["path"]
+            if _SECRET_FILE_RE.search(rel):
+                skipped.append(rel)
+                continue
+            if len(untracked) >= WS_UNTRACKED_MAX_FILES:
+                skipped.append(rel)
+                continue
+            real = os.path.join(top, rel)
+            if not os.path.isfile(real) or os.path.islink(real):
+                continue
+            try:
+                sz = os.path.getsize(real)
+                if sz > WS_UNTRACKED_MAX_FILE or total_u + sz > WS_UNTRACKED_MAX_TOTAL:
+                    skipped.append(rel)
+                    continue
+                raw = open(real, "rb").read()
+                if b"\x00" in raw[:4096]:
+                    skipped.append(rel)
+                    continue
+                text = raw.decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            untracked.append({"path": rel, "content": text})
+            total_u += len(raw)
+    return {
+        "is_git": True,
+        "branch": branch.strip() if branch.strip() != "HEAD" else "",
+        "remote_url": remote_url.strip(),
+        "head": head.strip(),
+        "patch": patch,
+        "patch_truncated": truncated,
+        "untracked": untracked,
+        "skipped": skipped[:30],
+    }
+
+
+def ws_git_apply_patch(cwd: str, patch: str = "", untracked: list[dict] | None = None) -> dict:
+    """Применить git-патч и untracked-файлы на целевой машине при cross-machine handoff."""
+    root = _ws_root(cwd)
+    top = _git_toplevel(root) or root
+    applied_patch = False
+    warnings: list[str] = []
+    written: list[str] = []
+    if patch and patch.strip():
+        if not _git_toplevel(root):
+            warnings.append("target folder is not a git repository")
+        else:
+            try:
+                res = subprocess.run(
+                    ["git", "-C", top, "apply", "--3way", "--whitespace=nowarn", "-"],
+                    input=patch, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                )
+                if res.returncode == 0:
+                    applied_patch = True
+                else:
+                    res2 = subprocess.run(
+                        ["git", "-C", top, "apply", "--whitespace=nowarn", "--reject", "-"],
+                        input=patch, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                    )
+                    if res2.returncode == 0:
+                        applied_patch = True
+                    else:
+                        warnings.append(((res.stderr or res2.stderr or "").strip()[:300]) or "git apply had conflicts")
+            except (OSError, subprocess.SubprocessError) as e:
+                warnings.append(str(e)[:200])
+    for item in (untracked or [])[:WS_UNTRACKED_MAX_FILES]:
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get("path") or "").strip()
+        content = item.get("content")
+        if not rel or not isinstance(content, str) or _SECRET_FILE_RE.search(rel):
+            continue
+        try:
+            real, norm = _ws_resolve(top, rel)
+            if norm == ".git" or norm.startswith(".git/"):
+                continue
+            os.makedirs(os.path.dirname(real), exist_ok=True)
+            with open(real, "w", encoding="utf-8") as f:
+                f.write(content[:WS_UNTRACKED_MAX_FILE])
+            written.append(norm)
+        except (ToolPathError, OSError) as e:
+            warnings.append(f"{rel}: {e}")
+    return {"applied": applied_patch or bool(written), "patch_applied": applied_patch,
+            "untracked_written": written, "warnings": warnings}
 
 
 async def ws_term_exec(cwd: str, cmd: str, timeout: int = 30) -> dict:

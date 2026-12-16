@@ -518,6 +518,7 @@ class Session:
         self.access_told: str | None = None     # режим доступа, о котором агент уже знает в этом процессе моста
         self.shells: dict[str, dict] = {}       # «!» с сайта: идущие команды владельца (shid → процесс)
         self.shell_ctx: list[dict] = []         # их итоги — агенту вместе со следующим сообщением владельца
+        self._term: dict | None = None          # живой PTY-терминал шторки Workspace (отдельно от ленты чата)
         self.review: dict | None = None         # идущая облачная проверка (ultrareview): {task, until, url}
         self.agents: dict[str, dict] = {}       # идущие задачи агентов (Agent/Task: суб- и фоновые) — «В фоне»
 
@@ -1947,6 +1948,176 @@ class Session:
         self.shell_ctx = []
         return "\n".join(parts)
 
+    # ── живой PTY-терминал шторки Workspace (отдельно от ленты чата, со стримингом и Ctrl+C) ────────────────
+
+    _TERM_MAX_BUF = 65536
+    _TERM_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x07")
+
+    def _term_clean(self, raw: str) -> str:
+        s = self._TERM_ANSI.sub("", raw).replace("\r\n", "\n")
+        if "\r" in s:
+            s = "\n".join(part.rsplit("\r", 1)[-1] for part in s.split("\n"))
+        return s
+
+    def term_state(self, clear: bool = False) -> dict:
+        t = self._term
+        if clear and t is not None:
+            t["buf"] = ""
+        alive = bool(t and t.get("alive"))
+        return {"ok": True, "alive": alive, "output": (t or {}).get("buf") or "",
+                "code": (t or {}).get("code"), "cwd": self.row["cwd"]}
+
+    async def term_start(self, cmd: str | None = None) -> dict:
+        t = self._term
+        if t and t.get("alive"):
+            if cmd and cmd.strip():
+                await self.term_input(cmd.strip() + "\n")
+            return self.term_state()
+        cwd = self.row["cwd"]
+        if not os.path.isdir(cwd):
+            raise BridgeError("session folder does not exist")
+        t = {"proc": None, "master": None, "task": None, "buf": (t or {}).get("buf") or "", "alive": True, "code": None}
+        self._term = t
+        env = {**os.environ, "TERM": "xterm-256color", "COLUMNS": "100", "LINES": "30"}
+        if os.name != "nt":
+            import pty
+            master, slave = pty.openpty()
+            try:
+                import fcntl
+                import struct
+                import termios
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            except Exception:  # noqa: BLE001
+                pass
+            sh = os.environ.get("SHELL") or "/bin/bash"
+            if not os.path.exists(sh):
+                sh = "/bin/sh"
+            argv = [sh, "-i"]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv, cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            except Exception:
+                os.close(master)
+                os.close(slave)
+                t["alive"] = False
+                raise
+            os.close(slave)
+            t["proc"] = proc
+            t["master"] = master
+            t["task"] = asyncio.create_task(self._term_pump_pty(t))
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                "powershell.exe", "-NoLogo", "-NoProfile", "-Command", "-",
+                cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            t["proc"] = proc
+            t["task"] = asyncio.create_task(self._term_pump_pipe(t))
+        self._live({"kind": "ws_term", "op": "start"})
+        if cmd and cmd.strip():
+            await asyncio.sleep(0.08)
+            await self.term_input(cmd.strip() + "\n")
+        return self.term_state()
+
+    def _term_append(self, t: dict, text: str) -> None:
+        if not text:
+            return
+        t["buf"] = (t.get("buf") or "") + text
+        if len(t["buf"]) > self._TERM_MAX_BUF:
+            t["buf"] = t["buf"][-self._TERM_MAX_BUF:]
+        self._live({"kind": "ws_term", "op": "out", "text": text})
+
+    async def _term_pump_pty(self, t: dict) -> None:
+        master = t["master"]
+        proc = t["proc"]
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.to_thread(os.read, master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                self._term_append(t, self._term_clean(dec.decode(chunk)))
+            tail = dec.decode(b"", final=True)
+            if tail:
+                self._term_append(t, self._term_clean(tail))
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            t["master"] = None
+            code = await proc.wait()
+            t["alive"] = False
+            t["code"] = code
+            self._live({"kind": "ws_term", "op": "exit", "code": code})
+
+    async def _term_pump_pipe(self, t: dict) -> None:
+        proc = t["proc"]
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            while proc.stdout:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                self._term_append(t, self._term_clean(dec.decode(chunk)))
+            tail = dec.decode(b"", final=True)
+            if tail:
+                self._term_append(t, self._term_clean(tail))
+        finally:
+            code = await proc.wait()
+            t["alive"] = False
+            t["code"] = code
+            self._live({"kind": "ws_term", "op": "exit", "code": code})
+
+    async def term_input(self, data: str = "", ctrl: str = "") -> dict:
+        t = self._term
+        if not t or not t.get("alive"):
+            if ctrl:
+                return self.term_state()
+            await self.term_start(data)
+            return self.term_state()
+        ctrl = (ctrl or "").strip().lower()
+        if ctrl == "c":
+            payload = b"\x03"
+        elif ctrl == "d":
+            payload = b"\x04"
+        else:
+            payload = str(data or "").encode("utf-8")
+        if t.get("master") is not None:
+            try:
+                await asyncio.to_thread(os.write, t["master"], payload)
+            except OSError:
+                pass
+        elif t.get("proc") and t["proc"].stdin:
+            if ctrl == "c":
+                self._shell_kill(t["proc"])
+            else:
+                t["proc"].stdin.write(payload)
+                await t["proc"].stdin.drain()
+        return self.term_state()
+
+    async def term_kill(self) -> dict:
+        t = self._term
+        if not t:
+            return self.term_state()
+        proc = t.get("proc")
+        if proc and proc.returncode is None:
+            self._shell_kill(proc)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except asyncio.TimeoutError:
+                try:
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+        t["alive"] = False
+        return self.term_state()
+
     async def stop(self) -> None:
         self.stopped = True
         self.cancel_resume()
@@ -2258,8 +2429,81 @@ class Bridge:
                              "to": session.id})
         return session
 
+    def handoff_pack(self, sid: str) -> dict:
+        """Собрать пакет переноса сессии на другую машину: выжимка контекста + незакоммиченный git-патч."""
+        from . import local_tools
+        old = self.get(sid)
+        row = old.row
+        d = self.digest(sid)
+        cwd = row["cwd"]
+        rel = [p[len(cwd) + 1:] if p.startswith(cwd + "/") else p for p in d["files"]]
+        git_pack = local_tools.ws_git_export_patch(cwd)
+        return {
+            "from_sid": sid,
+            "title": row["title"] or "",
+            "agent": row.get("agent") or "claude",
+            "agent_name": agents.NAMES.get(row.get("agent") or "claude", "another agent"),
+            "project": row["project"],
+            "project_name": row.get("project_name") or row["project"],
+            "branch": row.get("branch") or git_pack.get("branch") or "",
+            "access": old.access,
+            "messages": [_trim(t, 1500) for t in d["messages"][-20:]],
+            "answers": [_trim(t, 3000) for t in d["answers"][-6:]],
+            "files": rel[:60],
+            "git": git_pack,
+        }
+
+    def handoff_receive(self, project: str, agent: str, pack: dict, *, model: str | None = None,
+                        effort: str | None = None, branch: str | None = None, cwd: str | None = None,
+                        patch_result: dict | None = None) -> Session:
+        """Принять перенесённую с другой машины сессию: создать сессию с контекстом и статусом патча."""
+        if agent not in agents.NAMES:
+            raise BridgeError("no such agent")
+        from_machine = str(pack.get("from_machine_name") or pack.get("from_machine") or "another machine")
+        from_agent = str(pack.get("agent_name") or pack.get("agent") or "another agent")
+        from_title = str(pack.get("title") or "New session")
+        parts = [f"[Transferred session “{from_title}” from {from_agent} on {from_machine}. What happened:"]
+        msgs = [str(m) for m in (pack.get("messages") or []) if m]
+        ans = [str(a) for a in (pack.get("answers") or []) if a]
+        files = [str(f) for f in (pack.get("files") or []) if f]
+        if msgs:
+            parts.append("Owner's messages:\n" + "\n".join(f"{n}. {_trim(t, 1500)}" for n, t in enumerate(msgs[-20:], 1)))
+        if ans:
+            parts.append("Agent's final answers:\n" + "\n\n".join(f"— {_trim(t, 3000)}" for t in ans[-6:]))
+        if files:
+            parts.append("Changed files: " + ", ".join(files[:60]))
+        if patch_result:
+            if patch_result.get("applied"):
+                extra = []
+                if patch_result.get("patch_applied"):
+                    extra.append("uncommitted git diff applied")
+                if patch_result.get("untracked_written"):
+                    extra.append(f"{len(patch_result['untracked_written'])} untracked file(s) copied")
+                parts.append("Working tree transfer: " + ", ".join(extra) + ".")
+            if patch_result.get("warnings"):
+                parts.append("Transfer warnings: " + "; ".join(str(w) for w in patch_result["warnings"][:5]))
+        parts.append("Check git status / git diff if needed before editing.]\n\nNew message from the owner:\n")
+        session = self.create(project, model, effort, agent, intro="\n\n".join(parts),
+                              access=pack.get("access"), branch=branch, cwd=cwd)
+        title = str(pack.get("title") or "").strip()
+        if title:
+            self.update(session.id, title=title[:120])
+        self.add_event(session.id, {
+            "kind": "handoff",
+            "from": str(pack.get("from_sid") or ""),
+            "from_title": title,
+            "from_agent": str(pack.get("agent") or "claude"),
+            "from_machine": from_machine,
+            "messages": len(msgs),
+            "answers": len(ans),
+            "files": files[:60],
+            "patch_applied": bool(patch_result and patch_result.get("applied")),
+        })
+        return session
+
     async def delete(self, sid: str) -> None:
         session = self.get(sid)
+        await session.term_kill()
         await session.close()
         self.db.execute("UPDATE sessions SET archived = 1, resume_at = NULL WHERE id = ?", (sid,))
         self.db.execute("DELETE FROM outbox WHERE session = ?", (sid,))
@@ -2448,6 +2692,7 @@ class Bridge:
 
     async def shutdown(self) -> None:
         for session in list(self.sessions.values()):
+            await session.term_kill()
             if session.client:
                 await session.close()
 

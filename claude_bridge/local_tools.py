@@ -876,17 +876,18 @@ def ws_git_status(cwd: str) -> dict:
     total_add = 0
     total_del = 0
     untracked_counted = 0
-    for f in files[:300]:
+    for idx, f in enumerate(files):
         p = f["path"]
         w = ns_work.get(p, (0, 0))
         c = ns_idx.get(p, (0, 0))
         add = w[0] + c[0]
         dl = w[1] + c[1]
-        if f["status"] == "U" and add == 0 and untracked_counted < 40:
+        if f["status"] == "U" and add == 0 and idx < 300 and untracked_counted < 40:
             untracked_counted += 1
             add = _count_text_lines(os.path.join(top, p))
-        f["add"] = add
-        f["del"] = dl
+        if idx < 300:
+            f["add"] = add
+            f["del"] = dl
         total_add += add
         total_del += dl
     return {
@@ -897,6 +898,7 @@ def ws_git_status(cwd: str) -> dict:
         "ahead": ahead,
         "behind": behind,
         "files": files[:300],
+        "total_files": len(files),
         "truncated": len(files) > 300,
         "total_add": total_add,
         "total_del": total_del,

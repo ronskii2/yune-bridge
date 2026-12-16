@@ -500,6 +500,7 @@ class Session:
         self.lock = asyncio.Lock()
         self.status = "idle"
         self.pending: dict[str, tuple[str, asyncio.Future]] = {}
+        self._answer_files: dict[str, list[dict]] = {}  # файлы, приложенные к живому ответу на вопрос (rid → [file_info])
         self.asks: dict[tuple[str, str], dict] = {}     # ключи, которых ждёт агент: (имя, файл) → {rid, task, waiters}
         self.last_active = time.monotonic()
         self.live = ""
@@ -1381,10 +1382,18 @@ class Session:
         rid = ctx.tool_use_id or uuid.uuid4().hex[:12]
         self._event({"kind": "question", "rid": rid, "questions": _trim(inp.get("questions") or [])})
         answers = await self._wait(rid, "question")
+        files = self._answer_files.pop(rid, [])
         if answers is None:
             return PermissionResultDeny(message="The owner stopped the turn", interrupt=True)
         answers = match_answers(inp.get("questions") or [], answers)
         self._event({"kind": "answer", "rid": rid, "answers": answers})
+        if files:
+            note = self._files_note(files)
+            keys = list(answers.keys())
+            if keys:
+                answers[keys[-1]] = (str(answers[keys[-1]] or "").strip() + "\n\n" + note).strip()
+            else:
+                answers["Attached files"] = note
         return PermissionResultAllow(updated_input={**inp, "answers": answers})
 
     async def _permit(self, name: str, inp: dict, ctx):
@@ -1455,20 +1464,36 @@ class Session:
         if not entry[1].done():
             entry[1].set_result(value)
 
+    def _resolve_fids(self, fids: list[str] | None) -> list[dict]:
+        clean = [str(f) for f in (fids or [])[:20] if f]
+        return [f for f in (self.bridge.file_info(self.id, fid) for fid in clean) if f]
+
+    @staticmethod
+    def _files_note(files: list[dict]) -> str:
+        if not files:
+            return ""
+        return "Files attached by the owner:\n" + "\n".join(
+            f"- {f['path']} ({f['name']}, {f['mime']})" for f in files
+        )
+
     async def answer_question(self, rid: str, answers: dict[str, str], fids: list[str] | None = None,
                               answer: dict | None = None) -> bool:
-        """Ответ на вопрос (AskUserQuestion / ask_question). Живой запрос — будим _wait (False: файлы идут отдельно);
-        если мост перезапускался, пока вопрос висел — отмечаем его отвеченным и продолжаем сессию с выбранными ответами
-        (True: приложенные файлы уже включены в этот ход)."""
+        """Ответ на вопрос (AskUserQuestion / ask_question). Приложенные файлы вкладываются прямо в ответ агенту
+        (True — дублирующий /send не нужен); если мост перезапускался, продолжаем сессию с ответами и файлами."""
         entry = self.pending.get(rid)
         if entry and entry[0] == "question":
+            files = self._resolve_fids(fids)
+            if files:
+                self._answer_files[rid] = files
+                self._event({"kind": "user", "text": "",
+                             "files": [{k: f[k] for k in ("fid", "name", "mime", "size")} for f in files]})
             self.pending.pop(rid, None)
             if not self.pending and self.status == "waiting":
                 self._set_status("running" if self.client else "idle")
             self._live({"kind": "session", "session": self.public()})
             if not entry[1].done():
                 entry[1].set_result(answers)
-            return False
+            return bool(files)
         rows = self.bridge.db.execute(
             "SELECT id, data FROM events WHERE session = ? ORDER BY id DESC LIMIT 200", (self.id,)
         ).fetchall()
@@ -1500,6 +1525,8 @@ class Session:
             await self.send(prompt, clean_fids, answer, mode="auto")
             return True
         if files:
+            self._event({"kind": "user", "text": "",
+                         "files": [{k: f[k] for k in ("fid", "name", "mime", "size")} for f in files]})
             prompt += "\n\nFiles from the owner:\n" + "\n".join(
                 f"- {f['path']} ({f['name']}, {f['mime']})" for f in files
             )

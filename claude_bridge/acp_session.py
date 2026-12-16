@@ -128,11 +128,24 @@ class AcpSession(Session):
     async def answer_question(self, rid: str, answers: dict[str, str], fids: list[str] | None = None,
                               answer: dict | None = None) -> bool:
         if rid in self.open_asks:
-            self.resolve(rid, "question", answers)
-            return False
+            qs = self.open_asks.pop(rid)
+            matched = sessions.match_answers(qs, answers or {})
+            files = self._resolve_fids(fids)
+            self._event({"kind": "answer", "rid": rid, "answers": matched})
+            if files:
+                self._event({"kind": "user", "text": "",
+                             "files": [{k: f[k] for k in ("fid", "name", "mime", "size")} for f in files]})
+            self._live({"kind": "session", "session": self.public()})
+            pairs = "\n".join(f"- {q}\n  → {a}" for q, a in matched.items())
+            prompt = ASK_PROMPT.format(pairs=pairs)
+            if files:
+                prompt += "\n\n" + self._files_note(files)
+            images = [f["path"] for f in files if f["mime"].startswith("image/")]
+            asyncio.create_task(self._answer(prompt, images))
+            return bool(files)
         return await super().answer_question(rid, answers, fids, answer)
 
-    async def _answer(self, text: str) -> None:
+    async def _answer(self, text: str, images: list[str] | None = None) -> None:
         """Ответ с карточки — агенту новым ходом, вместе с отложенными сообщениями (их — в ленту, как обычно)."""
         items = [q for q in self.outbox if not q.get("hold")]
         if items:
@@ -141,7 +154,7 @@ class AcpSession(Session):
         if self.status == "idle":
             self.turn_failed = self.stopped = self.close_after_turn = False
         self._live({"kind": "session", "session": self.public()})
-        await self._submit(self._with_intro(text) + self._access_note(), [])
+        await self._submit(self._with_intro(text) + self._access_note(), images or [])
 
     @staticmethod
     def _ask_questions(u: dict) -> list | None:
@@ -585,6 +598,7 @@ class AcpSession(Session):
         self._flush_text()
         self._event({"kind": "question", "rid": rid, "questions": _trim(qs)})
         answers = await self._wait(rid, "question")
+        files = self._answer_files.pop(rid, [])
         if answers is None:
             return {"action": "cancel"}
         answers = sessions.match_answers(qs, answers)
@@ -618,6 +632,32 @@ class AcpSession(Session):
                     content[key] = said
             else:
                 content[key] = said
+        if files:
+            # Вкладываем пути к приложенным файлам прямо в elicitation content (в free-form other_key или
+            # строковое поле последнего вопроса), чтобы ACP-агент сразу увидел скриншоты в том же tool_result
+            note = self._files_note(files)
+            target = next((f for f in reversed(fields) if f[5]), None)
+            if target:
+                t_key, t_q, t_choices, _t_kind, t_multi, t_other = target
+                prev_other = str(content.get(t_other) or "").strip()
+                prev_said = str(answers.get(t_q) or "").strip()
+                if prev_other:
+                    content[t_other] = prev_other + "\n\n" + note
+                elif prev_said:
+                    content[t_other] = prev_said + "\n\n" + note
+                    if not t_multi:
+                        other_opt = next((v for lbl, (v, _d) in t_choices.items() if lbl.lower() == "other"), None)
+                        if other_opt is not None:
+                            content[t_key] = other_opt
+                else:
+                    content[t_other] = note
+            else:
+                free_key = next((k for k, _q, ch, t, _m, _ok in reversed(fields) if not ch and t == "string"), None)
+                if free_key:
+                    prev_val = str(content.get(free_key) or "").strip()
+                    content[free_key] = (prev_val + "\n\n" + note).strip() if prev_val else note
+                else:
+                    content["attached_files"] = note
         return {"action": "accept", "content": content}
 
     # ── управление ───────────────────────────────────────────────────────────────────────────────────────────

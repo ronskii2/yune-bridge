@@ -10,6 +10,8 @@ Mac (or Linux) — everything through the Bitwarden CLI, you type only your Bitw
   python3 ~/.yune-signer/yune-sign.py sign
                                          find the newest unsigned release on GitHub, check it and sign it; the
                                          signature goes to the site (only a valid signature is accepted there)
+  python3 ~/.yune-signer/yune-sign.py upload BUILD
+                                         the signature was saved but did not reach the site — send it again
 
 Phone (a-Shell) or any device without the CLI — paste the password from your password manager yourself:
   python3 sign_release.py key            print the public key for a password
@@ -42,6 +44,7 @@ import string
 import subprocess
 import sys
 import time
+import http.client as http_client
 import urllib.error
 import urllib.request
 import zipfile
@@ -71,16 +74,30 @@ BW_OLD_MAC = "cli-v2026.6.0"       # the last CLI on Node 22: newer builds need 
 
 
 def http(url: str, data: bytes | None = None, headers: dict | None = None) -> bytes:
-    """GET/POST; Python without trusted CA certificates (python.org installer on a Mac) — through the system curl."""
+    """GET/POST with retries. A network hiccup (the site's CDN closing a connection without a response, a reset,
+    a timeout) is retried, then the system curl is tried; Python without trusted CA certificates (python.org
+    installer on a Mac) goes to curl at once. HTTPError (the server answered) is never retried."""
     h = {**UA, **(headers or {})}
-    try:
-        req = urllib.request.Request(url, data=data, headers=h, method="POST" if data is not None else "GET")
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return r.read()
-    except urllib.error.URLError as e:
-        if isinstance(e, urllib.error.HTTPError) or "CERTIFICATE" not in str(e.reason).upper() or not shutil.which("curl"):
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=data, headers=h, method="POST" if data is not None else "GET")
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read()
+        except urllib.error.HTTPError:
             raise
-    cmd = ["curl", "-fsSL", "--max-time", "300", url] + [x for k, v in h.items() for x in ("-H", f"{k}: {v}")]
+        except urllib.error.URLError as e:
+            last = e
+            if "CERTIFICATE" in str(e.reason).upper():
+                break
+        except (ConnectionError, TimeoutError, http_client.HTTPException, OSError) as e:
+            last = e                                  # RemoteDisconnected, reset, read timeout…
+        print(f"  network: {last} — retry {attempt + 1}/2" if attempt < 2 else f"  network: {last}", flush=True)
+        if attempt < 2:
+            time.sleep(3 * (attempt + 1))
+    if not shutil.which("curl"):
+        raise RuntimeError(f"{url}: {last}")
+    cmd = ["curl", "-fsSL", "--retry", "2", "--max-time", "300", url] + [x for k, v in h.items() for x in ("-H", f"{k}: {v}")]
     if data is not None:
         cmd += ["--data-binary", "@-"]
     p = subprocess.run(cmd, input=data, capture_output=True)
@@ -357,12 +374,33 @@ def cmd_sign(args) -> None:
     print(f"signature saved: {out}")
     if args.no_upload:
         return
+    upload(args.site, build, text, sig, out)
+
+
+def upload(site: str, build: str, text: bytes, sig: bytes, sig_path: str) -> None:
+    """Send a signature to the site; a failure keeps the saved file and says how to resend it — no re-signing."""
     body = json.dumps({"manifest": text.decode(), "sig": base64.b64encode(sig).decode()}).encode()
     try:
-        print("site:", http(args.site.rstrip("/") + "/connect/bridge-signature", body,
+        print("site:", http(site.rstrip("/") + "/connect/bridge-signature", body,
                             {"Content-Type": "application/json"}).decode()[:200])
     except urllib.error.HTTPError as e:
         sys.exit(f"site refused: HTTP {e.code} {e.read().decode(errors='replace')[:200]}")
+    except Exception as e:
+        me = os.path.abspath(sys.argv[0])
+        sys.exit(f"\nThe signature is saved, but it did not reach the site: {e}\n"
+                 f"Send the same signature again (no password, no re-signing):\n"
+                 f"  python3 {me} upload {build} --sig {sig_path}")
+
+
+def cmd_upload(args) -> None:
+    """Resend a saved signature: release.txt from GitHub + the .sig file; checked by the site (and here, by key)."""
+    path = args.sig or os.path.join(os.getcwd(), f"release-{args.build}.sig")
+    with open(path, "rb") as f:
+        sig = f.read()
+    text = get(ASSET.format(build=args.build, name="release.txt"))
+    if parse(text)["build"] != args.build:
+        sys.exit("release.txt names another build — not sent")
+    upload(args.site, args.build, text, sig, path)
 
 
 def cmd_verify(args) -> None:
@@ -389,11 +427,16 @@ def main() -> None:
     s.add_argument("--manual", action="store_true", help="paste the password instead of reading it from Bitwarden")
     s.add_argument("--site", default=SITE, help=f"where to send the signature ({SITE})")
     s.add_argument("--no-upload", action="store_true", help="only save the signature file")
+    u = sub.add_parser("upload", help="send a saved signature again (after a network failure)")
+    u.add_argument("build")
+    u.add_argument("--sig", help="signature file (default: ./release-BUILD.sig)")
+    u.add_argument("--site", default=SITE, help=f"where to send the signature ({SITE})")
     v = sub.add_parser("verify", help="check a published release")
     v.add_argument("build")
     v.add_argument("--key", action="append", help="expected public key (hex); repeatable")
     args = p.parse_args()
-    {"setup": cmd_setup, "key": cmd_key, "sign": cmd_sign, "verify": cmd_verify}[args.cmd](args)
+    {"setup": cmd_setup, "key": cmd_key, "sign": cmd_sign, "upload": cmd_upload,
+     "verify": cmd_verify}[args.cmd](args)
 
 
 if __name__ == "__main__":

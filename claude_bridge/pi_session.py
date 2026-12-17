@@ -93,6 +93,7 @@ class PiSession(Session):
     async def _ensure(self) -> None:
         if self.client:
             return
+        await self.ensure_cwd()
         sid = self.row["claude_id"] or self.id
         argv = [agents.CLIS["pi"], "--mode", "rpc", "--session-id", sid, "--extension", extension_path()]
         self.proc = await asyncio.create_subprocess_exec(

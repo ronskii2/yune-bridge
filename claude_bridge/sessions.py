@@ -100,6 +100,9 @@ IDLE_CLOSE_SEC = 10 * 60
 BG_MAX_SEC = 6 * 3600
 # Авто-уборка чистых и вмерженных worktree архивных/осиротевших сессий: на старте (первый тик sweep) и раз в 6 часов
 WORKTREE_GC_SEC = max(60, int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_GC_SEC") or 6 * 3600))
+# У открытой сессии, которая столько молчит, чистый вмерженный worktree тоже убираем (копия репозитория — сотни МБ);
+# напишут в неё — Session.ensure_cwd вернёт папку на место. 0 — не убирать
+WORKTREE_IDLE_SEC = int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_IDLE_SEC") or 24 * 3600)
 # Облачная проверка /code-review ultra (Session.ultrareview): находки Claude Code присылает в сессию сам (task-notification)
 # — пока она идёт, процесс не гасим; дольше этого не ждём (у «claude ultrareview» по умолчанию 45 минут)
 REVIEW_MAX_SEC = 60 * 60
@@ -706,6 +709,19 @@ class Session:
                     self.row["active_turn"] = val
                     self.bridge.db.execute("UPDATE sessions SET active_turn = ? WHERE id = ?", (val, self.id))
 
+    async def ensure_cwd(self) -> None:
+        """Папку простаивавшей сессии могла убрать уборка worktree — вернуть до запуска процесса или команды."""
+        self.last_active = time.monotonic()
+        async with self.bridge.wt_lock:
+            if not projects.is_missing_worktree(self.row.get("cwd")):
+                return
+            try:
+                await asyncio.to_thread(projects.restore_worktree, self.row["project"], self.row["cwd"],
+                                        self.row.get("branch"))
+            except ValueError as e:
+                raise BridgeError(str(e)) from None
+            log.info("[%s] restored worktree %s", self.id, self.row["cwd"])
+
     # ── процесс claude ──────────────────────────────────────────────────────
 
     def _host_tools(self) -> list:
@@ -957,6 +973,7 @@ class Session:
         async with self.lock:
             if self.client:
                 return
+            await self.ensure_cwd()
             if YUNE_MCP:                    # каталог сайта на момент старта процесса; нет ответа — без плагина
                 self.plugin_dir = await asyncio.to_thread(yune_plugin.build, YUNE_MCP, self.id, PLUGINS_DIR)
             client = ClaudeSDKClient(self._options())
@@ -2034,6 +2051,7 @@ class Session:
         size, t0, code, timeout = 0, time.monotonic(), None, False
         dec = codecs.getincrementaldecoder("utf-8")("replace")
         try:
+            await self.ensure_cwd()
             proc = await asyncio.create_subprocess_exec(
                 *self._shell_argv(cmd), cwd=self.row["cwd"], stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=os.name != "nt")
@@ -2135,6 +2153,7 @@ class Session:
             if cmd and cmd.strip():
                 await self.term_input(cmd.strip() + "\n")
             return self.term_state()
+        await self.ensure_cwd()
         cwd = self.row["cwd"]
         if not os.path.isdir(cwd):
             raise BridgeError("session folder does not exist")
@@ -2342,6 +2361,7 @@ class Bridge:
         self.limit_seen: set[tuple] = set()         # предупреждения, уже показанные в ленте
         self.auto_compacted: dict[str, float] = {}  # сессия → cache_at, по которому автосжатие уже было (не повторять)
         self._last_wt_gc: float = 0.0               # последний прогон сборщика неиспользуемых worktree (monotonic)
+        self.wt_lock = asyncio.Lock()               # уборка worktree и его возврат — по очереди
         self.shutting_down: bool = False            # True во время shutdown(): active_turn в БД не обнуляется
 
     # ── база ────────────────────────────────────────────────────────────────
@@ -2700,6 +2720,10 @@ class Bridge:
     async def _cleanup_session_worktree(self, sid: str, cwd: str | None, branch_owned: bool) -> dict | None:
         """Если удалённая сессия жила в своём worktree и он больше никем не занят — убрать, когда чисто и всё слито."""
         if not cwd or not projects.is_managed_worktree(cwd):
+            if projects.is_missing_worktree(cwd) and (branch_owned or projects.is_auto_worktree_dir(cwd)):
+                row = self.db.execute("SELECT project, branch FROM sessions WHERE id = ?", (sid,)).fetchone()
+                await asyncio.to_thread(projects.drop_session_branch, row["project"], row["branch"],
+                                        self._active_worktree_state()[1])
             return None
         active_cwds, active_branches = self._active_worktree_state()
         if os.path.realpath(cwd) in active_cwds:
@@ -2726,6 +2750,44 @@ class Bridge:
         cleaned = await asyncio.to_thread(projects.gc_worktrees, active_cwds, archived_owned, active_branches)
         for item in cleaned:
             log.info("[gc] cleaned worktree %s (branch=%s)", item["cwd"], item.get("removed_branch") or "-")
+        return cleaned + await self._gc_idle_worktrees()
+
+    def _idle_worktrees(self) -> dict[str, list[str]]:
+        """worktree → его открытые сессии, если все они молчат дольше WORKTREE_IDLE_SEC и ничего не держат."""
+        by_cwd: dict[str, list] = {}
+        for r in self.db.execute("SELECT id, cwd, updated, active_turn, resume_at FROM sessions WHERE archived = 0"):
+            if projects.is_managed_worktree(r["cwd"]):
+                by_cwd.setdefault(os.path.realpath(r["cwd"]), []).append(r)
+        old, mono = time.time() - WORKTREE_IDLE_SEC, time.monotonic()
+
+        def idle(r) -> bool:
+            if r["updated"] > old or r["active_turn"] or r["resume_at"]:
+                return False
+            s = self.sessions.get(r["id"])
+            return not s or not (s.client or s.status != "idle" or s.pending or s.outbox or s.shells or s.review
+                                 or (s._term or {}).get("alive") or mono - s.last_active < WORKTREE_IDLE_SEC)
+        return {cwd: [r["id"] for r in rows] for cwd, rows in by_cwd.items() if all(idle(r) for r in rows)}
+
+    async def _gc_idle_worktrees(self) -> list[dict]:
+        """Чистые вмерженные worktree давно молчащих открытых сессий: папку убираем, ветку и сессию оставляем."""
+        if WORKTREE_IDLE_SEC <= 0:
+            return []
+        cleaned = []
+        for cwd in self._idle_worktrees():
+            async with self.wt_lock:
+                sids = self._idle_worktrees().get(cwd)      # пока ждали, в сессию могли написать
+                if not sids:
+                    continue
+                res = await asyncio.to_thread(projects.cleanup_worktree, cwd, restorable=True)
+                if not res["removed_worktree"]:
+                    log.info("[gc] kept idle worktree %s (%s)", cwd, res["reason"])
+                    continue
+                for sid in sids:                            # вернуть — на той ветке, что была в папке
+                    self.db.execute("UPDATE sessions SET branch = ? WHERE id = ?", (res["branch"], sid))
+                    if sid in self.sessions:
+                        self.sessions[sid].row["branch"] = res["branch"]
+                log.info("[gc] cleaned idle worktree %s (branch=%s kept)", cwd, res["branch"])
+                cleaned.append(res)
         return cleaned
 
     # ── файлы сессии: DATA/files/<сессия>/<fid>-<имя> ───────────────────────

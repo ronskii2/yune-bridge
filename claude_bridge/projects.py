@@ -596,6 +596,8 @@ def add_folder(path: str) -> dict:
 WORKTREES = os.path.join(os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.join(HOME, ".yune-bridge"), "worktrees")
 _PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "staging", "production", "prod"})
 _AUTO_WT_RE = re.compile(r"^(?:task-\d{4}-\d{4}|handoff-)")
+# вне git, но собирается заново: с такими файлами worktree открытой сессии убирать можно (.env и прочее — нельзя)
+_REGENERABLE = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".DS_Store"})
 _GIT_OP_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
                    "rebase-merge", "rebase-apply")
 
@@ -776,10 +778,84 @@ def _is_merged(base: str, rev: str) -> bool:
     return False
 
 
-def cleanup_worktree(cwd: str, *, delete_branch: bool = False, active_branches: set[str] | None = None) -> dict:
+def _drop_branch(base: str, name: str | None, active_branches: set[str] | None = None) -> bool:
+    """Удалить ненужную ветку (`git branch -d`, без -D): не защищённую, не занятую сессией или worktree."""
+    if (not name or name in _PROTECTED_BRANCHES or name.startswith("release/")
+            or (active_branches and name in active_branches) or name in _worktrees(base)):
+        return False
+    try:
+        return subprocess.run(["git", "-C", base, "branch", "-d", name],
+                              capture_output=True, text=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def drop_session_branch(project: str, branch: str | None, active_branches: set[str] | None = None) -> bool:
+    """Ветка удалённой сессии, чью папку уборка убрала раньше (restore_worktree)."""
+    card = resolve(project)
+    return bool(card and project != "server" and _is_git(card["path"])
+                and _drop_branch(card["path"], branch, active_branches))
+
+
+def _has_private_files(cwd: str) -> bool:
+    """Есть ли в папке файлы вне git, которые заново не собрать (.env, данные); не узнали — считаем, что есть."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, "status", "--porcelain", "-z", "--ignored"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode != 0:
+        return True
+    for item in r.stdout.split("\0"):
+        if item.startswith("!! "):
+            parts = item[3:].rstrip("/").split("/")
+            if not _REGENERABLE.intersection(parts) and not parts[-1].endswith((".log", ".pyc")):
+                return True
+    return False
+
+
+def _removable(path: str) -> bool:
+    """Все папки внутри можно очистить. Чужие (кэш, созданный контейнером от root) обрывали бы удаление на полпути."""
+    if os.name == "nt":
+        return True
+    return all(os.access(d, os.W_OK | os.X_OK) for d, _, _ in os.walk(path))
+
+
+def is_missing_worktree(cwd: str | None) -> bool:
+    """Папка сессии — worktree моста, которого сейчас нет на диске."""
+    if not cwd or os.path.exists(cwd):
+        return False
+    root, real = os.path.realpath(WORKTREES), os.path.realpath(cwd)
+    return real.startswith(root + os.sep) and len(os.path.relpath(real, root).split(os.sep)) == 2
+
+
+def restore_worktree(project: str, cwd: str, branch: str | None) -> None:
+    """Вернуть убранный worktree на прежнее место: по этому пути агент находит свою историю. Ветки уже нет (вмержена и
+    удалена) — она же заново от текущей. Ошибка — ValueError с английским текстом."""
+    if not is_missing_worktree(cwd):
+        return
+    card = resolve(project)
+    if not card or project == "server" or not _is_git(card["path"]) or not branch or branch.startswith("-"):
+        raise ValueError("session folder is gone and cannot be restored")
+    base = card["path"]
+    _git(base, "worktree", "prune")
+    exists = _git(base, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)
+    os.makedirs(os.path.dirname(cwd), exist_ok=True)
+    args = [cwd, branch] if exists else ["-b", branch, cwd]
+    try:
+        r = subprocess.run(["git", "-C", base, "worktree", "add", *args], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError("git worktree failed: " + str(e)[:200]) from None
+    if r.returncode:
+        raise ValueError("git worktree failed: " + ((r.stderr or r.stdout).strip()[:300] or str(r.returncode)))
+
+
+def cleanup_worktree(cwd: str, *, delete_branch: bool = False, active_branches: set[str] | None = None,
+                     restorable: bool = False) -> dict:
     """Безопасно убрать неиспользуемый worktree (и его ветку, если delete_branch=True).
     Никогда не трогает основной репозиторий, грязный worktree (modified/untracked), незавершённый merge/rebase
-    или ветку с неслитыми коммитами. Использует только `git worktree remove` (без --force) и `git branch -d` (без -D)."""
+    или ветку с неслитыми коммитами. Использует только `git worktree remove` (без --force) и `git branch -d` (без -D).
+    restorable — сессия ещё открыта и папку вернёт restore_worktree: нужна ветка и никаких своих файлов вне git."""
     res = {"cwd": cwd, "removed_worktree": False, "removed_branch": None, "reason": "skipped"}
     if not is_managed_worktree(cwd):
         res["reason"] = "not_managed"
@@ -811,6 +887,13 @@ def cleanup_worktree(cwd: str, *, delete_branch: bool = False, active_branches: 
         res["reason"] = "unmerged"
         return res
     cur_br = current_branch(cwd)
+    if restorable and (not cur_br or _has_private_files(cwd)):
+        res["reason"] = "private_files" if cur_br else "no_branch"
+        return res
+    if not _removable(cwd):
+        res["reason"] = "not_writable"
+        return res
+    res["branch"] = cur_br
     real_cwd = os.path.realpath(cwd)
     parent = os.path.dirname(real_cwd)
     try:
@@ -830,17 +913,8 @@ def cleanup_worktree(cwd: str, *, delete_branch: bool = False, active_branches: 
             os.rmdir(parent)                                    # убрать пустую папку <репо>-<хеш>
     except OSError:
         pass
-    if delete_branch and cur_br:
-        if (cur_br not in _PROTECTED_BRANCHES and not cur_br.startswith("release/")
-                and not (active_branches and cur_br in active_branches)
-                and cur_br not in _worktrees(base)):
-            try:
-                br = subprocess.run(["git", "-C", base, "branch", "-d", cur_br],
-                                    capture_output=True, text=True, timeout=15)
-                if br.returncode == 0:
-                    res["removed_branch"] = cur_br
-            except (OSError, subprocess.SubprocessError):
-                pass
+    if delete_branch and _drop_branch(base, cur_br, active_branches):
+        res["removed_branch"] = cur_br
     return res
 
 

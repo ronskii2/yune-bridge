@@ -171,6 +171,7 @@ class CodexSession(Session):
         self.failed, self.seen, self.stderr_tail = False, set(), []
         self.last_error, self.limit_seen_turn = None, False
         self.started_at = time.monotonic()
+        await self.ensure_cwd()
         extra_env: dict[str, str] = {}
         if sessions.YUNE_MCP:
             extra_env["YUNE_MCP_TOKEN"] = sessions.YUNE_MCP["token"]

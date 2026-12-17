@@ -661,6 +661,10 @@ def make_app(bridge: Bridge) -> web.Application:
                 })
                 return _json({"ok": True, "session": session.public()})
             elif name == "gitstatus":
+                if projects.is_missing_worktree(session.row["cwd"]):    # убран уборкой — значит, чистый; ради показа не возвращаем
+                    return _json({"ok": True, "is_git": True, "branch": session.row.get("branch") or "", "upstream": "",
+                                  "ahead": 0, "behind": 0, "files": [], "total_files": 0, "truncated": False,
+                                  "total_add": 0, "total_del": 0})
                 try:
                     res = await asyncio.to_thread(local_tools.ws_git_status, session.row["cwd"])
                     br = str(res.get("branch") or "").strip()

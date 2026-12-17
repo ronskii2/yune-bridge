@@ -524,6 +524,7 @@ class Session:
         self.pending: dict[str, tuple[str, asyncio.Future]] = {}
         self._answer_files: dict[str, list[dict]] = {}  # файлы, приложенные к живому ответу на вопрос (rid → [file_info])
         self.asks: dict[tuple[str, str], dict] = {}     # ключи, которых ждёт агент: (имя, файл) → {rid, task, waiters}
+        self.pay_asks: dict[str, dict] = {}             # платёжные заявки в ленте: id → {rid, task, waiters, released}
         self.last_active = time.monotonic()
         self.live = ""
         self.live_sent = 0.0
@@ -973,8 +974,8 @@ class Session:
             reader, self.reader = self.reader, None
             if reader:
                 reader.cancel()
-            for _kind, fut in self.pending.values():
-                if not fut.done():
+            for kind, fut in self.pending.values():
+                if kind != "payment" and not fut.done():       # заявку решает владелец, а не закрытие процесса
                     fut.set_result(None)
             if client:
                 try:
@@ -1363,6 +1364,102 @@ class Session:
             return
         await self._flush([q for q in self.outbox if not q.get("hold")],
                           lead=f"[The owner entered {key[0]}: saved to {key[1]}. {result.get('note') or ''} Continue.]")
+
+    # Платёжная заявка через MCP (request_payment): карточка в ленте сессии, ожидание до wait сек, при решении позже — будим
+    # сессию. Состояние заявки — только в базе сайта: «Стоп», закрытие процесса и перезапуск моста её не решают, карточка
+    # живёт до ответа владельца или срока ttl. Разрешение платить выдаёт тоже только сайт, один раз (claim_approval).
+
+    async def ask_payment(self, payment: dict, wait: float, ttl: float | None = None) -> dict:
+        rid = str(payment.get("id") or "")
+        if not rid:
+            raise BridgeError("payment id is required")
+        ask = self.pay_asks.get(rid)
+        if not ask or "task" not in ask:
+            ask = self.pay_asks[rid] = {"rid": rid, "waiters": 0, "released": asyncio.Event()}
+            ask["task"] = asyncio.create_task(self._payment_flow(ask, payment, ttl))
+        ask["waiters"] += 1
+        released = asyncio.create_task(ask["released"].wait())
+        try:
+            await asyncio.wait({ask["task"], released}, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            released.cancel()
+            ask["waiters"] -= 1
+        if not ask["task"].done():
+            return {"state": "waiting", "rid": rid}
+        if self.pay_asks.get(rid) is ask:
+            del self.pay_asks[rid]
+        return ask["task"].result()
+
+    async def _payment_flow(self, ask: dict, payment: dict, ttl: float | None) -> dict:
+        rid = ask["rid"]
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = ("payment", fut)
+        self._event({"kind": "payment", "rid": rid, "payment": payment})
+        if self.status == "running":
+            self._set_status("waiting")
+        self._live({"kind": "session", "session": self.public()})
+        try:
+            result = await asyncio.wait_for(fut, ttl)
+        except asyncio.TimeoutError:
+            result = {**payment, "status": "expired"}
+        finally:
+            had = self.pending.pop(rid, None) is not None
+            if had or self.status == "waiting":
+                if self.status == "waiting":
+                    self._set_status("running")
+                self._live({"kind": "session", "session": self.public()})
+        if not isinstance(result, dict):        # сессию удалили: решения не было, итог не выдумываем
+            if self.pay_asks.get(rid) is ask:
+                del self.pay_asks[rid]
+            return {"state": "waiting", "rid": rid}
+        self._event({"kind": "payment_done", "rid": rid, "payment": result})
+        if not ask["waiters"]:
+            asyncio.create_task(self._payment_wake(ask, rid, result))
+        return {"state": result.get("status") or "waiting", "payment": result}
+
+    def notify_payment(self, rid: str, payment: dict) -> None:
+        entry = self.pending.get(rid)
+        if entry and entry[0] == "payment":
+            self.resolve(rid, "payment", payment)
+            return
+        # Поздний отчёт (payment_report: sent/failed/uncertain) или решение, которого мост уже не ждал (перезапускался)
+        self._event({"kind": "payment_done", "rid": rid, "payment": payment})
+        if payment.get("status") in ("approved", "declined"):
+            ask = self.pay_asks[rid] = {"rid": rid, "waiters": 0}
+            asyncio.create_task(self._payment_wake(ask, rid, payment))
+
+    def _payment_release(self) -> None:
+        """«Стоп»: вызов агента оборван — никто его ответа не ждёт. Карточка остаётся, решение разбудит сессию."""
+        for ask in self.pay_asks.values():
+            if "released" in ask:
+                ask["released"].set()
+                ask["released"] = asyncio.Event()
+
+    async def _payment_wake(self, ask: dict, rid: str, payment: dict) -> None:
+        for _ in range(SECRET_WAKE_SEC // 2):
+            if self.pay_asks.get(rid) is not ask:
+                return
+            if self.status == "idle":
+                break
+            await asyncio.sleep(2)
+        if self.pay_asks.get(rid) is ask:
+            del self.pay_asks[rid]
+        st = payment.get("status")
+        # «Стоп» до решения: отказ и так ничего не меняет, а «Подтвердить» — явная команда владельца продолжать
+        if st not in ("approved", "declined") or self.status != "idle" or (self.stopped and st != "approved"):
+            return
+        if st == "approved":
+            cur = payment.get("currency")
+            lead = (
+                f"[The owner APPROVED payment {rid}: {payment.get('debit_total')} {cur} (recipient gets "
+                f"{payment.get('recipient_gets')} {cur}) to {payment.get('to')} via {payment.get('channel_slug')}. "
+                f"Before paying, call request_payment once more with the same arguments and idempotency_key='{rid}': it hands "
+                f"out the one-time permission. Pay only if it returns state=approved, then call payment_report.]"
+            )
+        else:
+            note = payment.get("decline_reason") or ""
+            lead = f"[The owner DECLINED payment {rid}." + (f" Reason: {note}" if note else "") + " Do not pay.]"
+        await self._flush([q for q in self.outbox if not q.get("hold")], lead=lead)
 
     async def _pre_tool(self, data: dict, tool_use_id, ctx) -> dict:
         """Хук PreToolUse: решение по режиму доступа раньше allow-правил настроек и режима SDK. full и чтение — без
@@ -2186,9 +2283,10 @@ class Session:
     async def stop(self) -> None:
         self.stopped = True
         self.cancel_resume()
-        for _kind, fut in list(self.pending.values()):
-            if not fut.done():
+        for kind, fut in list(self.pending.values()):
+            if kind != "payment" and not fut.done():
                 fut.set_result(None)
+        self._payment_release()
         if self.client and self.status != "idle":
             try:
                 await self.client.interrupt()
@@ -2577,6 +2675,9 @@ class Bridge:
         branch_owned = bool(session.row.get("branch_owned"))
         await session.term_kill()
         await session.close()
+        for kind, fut in list(session.pending.values()):
+            if kind == "payment" and not fut.done():
+                fut.set_result(None)
         self.db.execute("UPDATE sessions SET archived = 1, resume_at = NULL WHERE id = ?", (sid,))
         self.db.execute("DELETE FROM outbox WHERE session = ?", (sid,))
         # лента и файлы удалённой сессии больше не открываются — не храним (карточка остаётся для handoff)

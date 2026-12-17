@@ -520,6 +520,26 @@ def make_app(bridge: Bridge) -> web.Application:
                     wait = 45
                 return _json({"ok": True, **await session.ask_secret(
                     str(body.get("name") or ""), str(body.get("purpose") or "")[:600], str(body.get("path") or "")[:1000], wait)})
+            elif name == "askpayment":         # агент прислал платёжку через MCP (request_payment) — карточка в ленте
+                payment = body.get("payment")
+                if not isinstance(payment, dict) or not payment.get("id"):
+                    return _error("payment object with id is required")
+                try:
+                    wait = min(max(float(body.get("wait") or 45), 1), 240)
+                except (TypeError, ValueError):
+                    wait = 45
+                try:                           # через сколько секунд заявка истечёт (сайт считает по своим часам)
+                    ttl = min(max(float(body.get("ttl") or 1800), 1), 86400)
+                except (TypeError, ValueError):
+                    ttl = 1800.0
+                return _json({"ok": True, **await session.ask_payment(payment, wait, ttl)})
+            elif name == "payment":            # сайт прислал итог решения владельца или payment_report
+                rid = str(body.get("rid") or "")
+                payment = body.get("payment")
+                if not rid or not isinstance(payment, dict):
+                    return _error("rid and payment are required")
+                session.notify_payment(rid, payment)
+                return _json({"ok": True, "session": session.public()})
             elif name == "permit":
                 decision = body.get("decision")
                 if decision not in ("allow", "deny", "all"):

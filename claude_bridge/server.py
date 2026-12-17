@@ -439,13 +439,13 @@ def make_app(bridge: Bridge) -> web.Application:
                 session = bridge.handoff_receive(
                     project, str(body.get("agent") or "claude"), handoff_pack,
                     model=body.get("model"), effort=body.get("effort"),
-                    branch=branch, cwd=tree, patch_result=patch_result,
+                    branch=branch, cwd=tree, branch_owned=branch_new, patch_result=patch_result,
                 )
                 return _json({"ok": True, "session": session.public(), "patch": patch_result})
             session = bridge.create(project, body.get("model"), body.get("effort"), str(body.get("agent") or "claude"),
                                     intro=device_note(body.get("device")), access=body.get("access"),
                                     rules=body.get("rules") if isinstance(body.get("rules"), dict) else None,
-                                    branch=branch, cwd=tree,
+                                    branch=branch, cwd=tree, branch_owned=branch_new,
                                     visual_boards=bool(body.get("visual_boards", True)))
         except BridgeError as e:
             return _error(str(e))

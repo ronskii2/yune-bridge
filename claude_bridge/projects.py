@@ -594,6 +594,10 @@ def add_folder(path: str) -> dict:
 # Текущая ветка проекта — сессия в самой папке, как всегда. Другая или новая ветка — отдельный git worktree: ветку в
 # папке проекта не переключаем, там могут идти другие сессии. Worktree — в данных моста (worktrees/<папка>-<хеш>/<ветка>)
 WORKTREES = os.path.join(os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.join(HOME, ".yune-bridge"), "worktrees")
+_PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "staging", "production", "prod"})
+_AUTO_WT_RE = re.compile(r"^(?:task-\d{4}-\d{4}|handoff-)")
+_GIT_OP_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+                   "rebase-merge", "rebase-apply")
 
 
 def _worktrees(path: str) -> dict[str, str]:
@@ -711,6 +715,176 @@ def rename_branch(cwd: str, new_name: str, if_branch: str | None = None) -> str:
     if r.returncode:
         raise ValueError("git branch rename failed: " + ((r.stderr or r.stdout).strip()[:300] or str(r.returncode)))
     return target
+
+
+def is_managed_worktree(path: str | None) -> bool:
+    """True, только если path — существующая папка worktree строго внутри WORKTREES/<репо>-<хеш>/<ветка>."""
+    if not path or not os.path.isdir(path):
+        return False
+    root = os.path.realpath(WORKTREES)
+    real = os.path.realpath(path)
+    try:
+        if os.path.commonpath([root, real]) != root or real == root:
+            return False
+    except ValueError:
+        return False
+    rel = os.path.relpath(real, root)
+    parts = [p for p in rel.split(os.sep) if p and p != "."]
+    return len(parts) >= 2
+
+
+def is_auto_worktree_dir(path: str | None) -> bool:
+    """Авто-ветка (включая старые сессии до столбца branch_owned): папка worktree названа task-MMDD-HHMM* или handoff-*."""
+    return bool(path and _AUTO_WT_RE.match(os.path.basename(os.path.normpath(path))))
+
+
+def _worktree_base(cwd: str) -> tuple[str | None, str | None]:
+    """(корень основного репозитория, git_dir worktree) для linked worktree; иначе (None, None)."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-dir", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if r.returncode != 0:
+        return None, None
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None, None
+    git_dir = os.path.realpath(lines[0] if os.path.isabs(lines[0]) else os.path.join(cwd, lines[0]))
+    common_dir = os.path.realpath(lines[1] if os.path.isabs(lines[1]) else os.path.join(cwd, lines[1]))
+    if git_dir == common_dir:
+        return None, None                                       # это основной репозиторий, а не linked worktree
+    base = os.path.dirname(common_dir) if os.path.basename(common_dir) == ".git" else common_dir
+    if not os.path.isdir(base) or os.path.realpath(base) == os.path.realpath(cwd):
+        return None, None
+    return base, git_dir
+
+
+def _is_merged(base: str, rev: str) -> bool:
+    """True, если rev — предок HEAD основного репо, main, master или origin/HEAD (0 неслитых коммитов)."""
+    targets = ["HEAD", "refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD"]
+    for ref in targets:
+        try:
+            if not _git(base, "rev-parse", "--verify", "--quiet", ref):
+                continue
+            r = subprocess.run(["git", "-C", base, "merge-base", "--is-ancestor", rev, ref],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def cleanup_worktree(cwd: str, *, delete_branch: bool = False, active_branches: set[str] | None = None) -> dict:
+    """Безопасно убрать неиспользуемый worktree (и его ветку, если delete_branch=True).
+    Никогда не трогает основной репозиторий, грязный worktree (modified/untracked), незавершённый merge/rebase
+    или ветку с неслитыми коммитами. Использует только `git worktree remove` (без --force) и `git branch -d` (без -D)."""
+    res = {"cwd": cwd, "removed_worktree": False, "removed_branch": None, "reason": "skipped"}
+    if not is_managed_worktree(cwd):
+        res["reason"] = "not_managed"
+        return res
+    base, git_dir = _worktree_base(cwd)
+    if not base or not git_dir:
+        res["reason"] = "not_linked"
+        return res
+    if any(os.path.exists(os.path.join(git_dir, m)) for m in _GIT_OP_MARKERS):
+        res["reason"] = "in_progress"
+        return res
+    try:
+        st = subprocess.run(["git", "-C", cwd, "status", "--porcelain"],
+                            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        res["reason"] = "status_error"
+        return res
+    if st.returncode != 0:
+        res["reason"] = "status_error"
+        return res
+    if st.stdout.strip():
+        res["reason"] = "dirty"
+        return res
+    wt_head = _git(cwd, "rev-parse", "HEAD")
+    if not wt_head:
+        res["reason"] = "no_head"
+        return res
+    if not _is_merged(base, wt_head):
+        res["reason"] = "unmerged"
+        return res
+    cur_br = current_branch(cwd)
+    real_cwd = os.path.realpath(cwd)
+    parent = os.path.dirname(real_cwd)
+    try:
+        rm = subprocess.run(["git", "-C", base, "worktree", "remove", real_cwd],
+                            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        res["reason"] = "remove_error: " + str(e)[:160]
+        return res
+    if rm.returncode != 0:
+        res["reason"] = "remove_failed: " + ((rm.stderr or rm.stdout).strip()[:160] or str(rm.returncode))
+        return res
+    res["removed_worktree"] = True
+    res["reason"] = "ok"
+    try:
+        root = os.path.realpath(WORKTREES)
+        if parent != root and os.path.commonpath([root, parent]) == root:
+            os.rmdir(parent)                                    # убрать пустую папку <репо>-<хеш>
+    except OSError:
+        pass
+    if delete_branch and cur_br:
+        if (cur_br not in _PROTECTED_BRANCHES and not cur_br.startswith("release/")
+                and not (active_branches and cur_br in active_branches)
+                and cur_br not in _worktrees(base)):
+            try:
+                br = subprocess.run(["git", "-C", base, "branch", "-d", cur_br],
+                                    capture_output=True, text=True, timeout=15)
+                if br.returncode == 0:
+                    res["removed_branch"] = cur_br
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return res
+
+
+def gc_worktrees(active_cwds: set[str], archived_owned: dict[str, bool], active_branches: set[str] | None = None,
+                 *, min_orphan_age: float = 600.0) -> list[dict]:
+    """Сборщик мусора по WORKTREES: убирает чистые и вмерженные worktree архивных/осиротевших сессий."""
+    if not os.path.isdir(WORKTREES):
+        return []
+    root = os.path.realpath(WORKTREES)
+    now = time.time()
+    cleaned = []
+    try:
+        repo_dirs = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return []
+    for rdir in repo_dirs:
+        if not rdir.is_dir(follow_symlinks=False):
+            continue
+        try:
+            wt_entries = sorted(os.scandir(rdir.path), key=lambda e: e.name)
+        except OSError:
+            continue
+        for wt in wt_entries:
+            if not wt.is_dir(follow_symlinks=False):
+                continue
+            real_wt = os.path.realpath(wt.path)
+            if real_wt in active_cwds:
+                continue
+            known_archived = real_wt in archived_owned
+            if not known_archived:
+                try:
+                    if now - wt.stat().st_mtime < min_orphan_age:
+                        continue                                # свежий worktree: сессия может ещё создаваться
+                except OSError:
+                    continue
+            del_br = bool(archived_owned.get(real_wt)) or is_auto_worktree_dir(real_wt)
+            res = cleanup_worktree(real_wt, delete_branch=del_br, active_branches=active_branches)
+            if res["removed_worktree"]:
+                cleaned.append(res)
+        try:
+            os.rmdir(rdir.path)
+        except OSError:
+            pass
+    return cleaned
 
 
 def resolve(project: str) -> dict | None:

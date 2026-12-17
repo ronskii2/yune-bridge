@@ -98,6 +98,8 @@ CLI = agents.CLAUDE_CLI
 # Процесс claude — ~300 МБ; кеш промпта у API живёт 5 минут, держать процесс дольше — только память (15.11.2026)
 IDLE_CLOSE_SEC = 10 * 60
 BG_MAX_SEC = 6 * 3600
+# Авто-уборка чистых и вмерженных worktree архивных/осиротевших сессий: на старте (первый тик sweep) и раз в 6 часов
+WORKTREE_GC_SEC = max(60, int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_GC_SEC") or 6 * 3600))
 # Облачная проверка /code-review ultra (Session.ultrareview): находки Claude Code присылает в сессию сам (task-notification)
 # — пока она идёт, процесс не гасим; дольше этого не ждём (у «claude ultrareview» по умолчанию 45 минут)
 REVIEW_MAX_SEC = 60 * 60
@@ -334,7 +336,9 @@ COLUMNS = {"agent": "TEXT NOT NULL DEFAULT 'claude'", "intro": "TEXT", "origin":
            # «Отложить» на сайте (задачи): автосжатие такую не трогает — владелец к ней пока не вернётся
            "snoozed": "INTEGER NOT NULL DEFAULT 0",
            # ветка сессии в отдельном worktree (сайт: другая или новая ветка в черновике); NULL — папка проекта как есть
-           "branch": "TEXT"}
+           "branch": "TEXT",
+           # 1 — ветку создала сама сессия (branch_new / авто-ветка): при удалении чистой/вмерженной можно убрать и ветку
+           "branch_owned": "INTEGER NOT NULL DEFAULT 0"}
 
 
 class BridgeError(Exception):
@@ -857,7 +861,8 @@ class Session:
                             return text(f"Not started: {e}", True)
                     child = self.bridge.create(self.row["project"], str(args.get("model") or "") or None, None, agent,
                                                origin="sub:" + self.id, access=self.access,
-                                               branch=branch or self.row.get("branch"), cwd=tree or self.row["cwd"])
+                                               branch=branch or self.row.get("branch"), cwd=tree or self.row["cwd"],
+                                               branch_owned=bool(branch and args.get("new_branch")))
                     title = " ".join(str(args.get("title") or prompt).split())[:70]
                     self.bridge.update(child.id, title=title)
                     self.bridge.add_event(child.id, {"kind": "note", "code": "subtask_from", "to": self.id,
@@ -2212,6 +2217,7 @@ class Bridge:
         self.limits: dict[str, dict] = {}           # лимиты подписки Claude по окнам: последнее от Claude Code
         self.limit_seen: set[tuple] = set()         # предупреждения, уже показанные в ленте
         self.auto_compacted: dict[str, float] = {}  # сессия → cache_at, по которому автосжатие уже было (не повторять)
+        self._last_wt_gc: float = 0.0               # последний прогон сборщика неиспользуемых worktree (monotonic)
 
     # ── база ────────────────────────────────────────────────────────────────
 
@@ -2328,7 +2334,7 @@ class Bridge:
     def create(self, project: str, model: str | None, effort: str | None, agent: str | None = None,
                intro: str | None = None, origin: str | None = None, access: str | None = None,
                rules: dict | None = None, branch: str | None = None, cwd: str | None = None,
-               visual_boards: bool = True) -> Session:
+               branch_owned: bool = False, visual_boards: bool = True) -> Session:
         """cwd — папка worktree ветки branch (projects.branch_dir, server.py); без неё — папка проекта."""
         card = projects.resolve(project)
         if not card:
@@ -2351,10 +2357,12 @@ class Bridge:
             intro = card["note"].strip() + "\n\n" + (intro or "")
         sid, now = uuid.uuid4().hex[:12], time.time()
         self.db.execute("INSERT INTO sessions (id, project, project_name, cwd, model, effort, created, updated, agent, "
-                        "intro, origin, access, rules, branch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "intro, origin, access, rules, branch, branch_owned) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (sid, card["id"], card["name"], cwd, model, effort, now, now, agent, intro, origin,
                          access, json.dumps(rules, ensure_ascii=False) if rules else None,
-                         branch.strip() if branch and cwd != card["path"] else None))
+                         branch.strip() if branch and cwd != card["path"] else None,
+                         1 if (branch_owned and branch and cwd != card["path"]) else 0))
         session = self.get(sid)
         session.visual_boards = bool(visual_boards)
         self.publish({"session": sid, "kind": "session", "session": session.public()})
@@ -2452,7 +2460,8 @@ class Bridge:
         parts.append("Command logs are not included — if you need them, check yourself (git status, git diff, git log).]\n\n"
                      "New message from the owner:\n")
         session = self.create(row["project"], model, effort, agent, intro="\n\n".join(parts), origin=sid,
-                              access=old.access, branch=row.get("branch"), cwd=row["cwd"])
+                              access=old.access, branch=row.get("branch"), cwd=row["cwd"],
+                              branch_owned=bool(row.get("branch_owned")))
         session_title = (row["title"] + " (2)") if row["title"] else ""
         self.update(session.id, title=session_title[:120])
         self.add_event(session.id, {"kind": "handoff", "from": sid, "from_title": row["title"] or "",
@@ -2489,7 +2498,7 @@ class Bridge:
 
     def handoff_receive(self, project: str, agent: str, pack: dict, *, model: str | None = None,
                         effort: str | None = None, branch: str | None = None, cwd: str | None = None,
-                        patch_result: dict | None = None) -> Session:
+                        branch_owned: bool = False, patch_result: dict | None = None) -> Session:
         """Принять перенесённую с другой машины сессию: создать сессию с контекстом и статусом патча."""
         if agent not in agents.NAMES:
             raise BridgeError("no such agent")
@@ -2518,7 +2527,7 @@ class Bridge:
                 parts.append("Transfer warnings: " + "; ".join(str(w) for w in patch_result["warnings"][:5]))
         parts.append("Check git status / git diff if needed before editing.]\n\nNew message from the owner:\n")
         session = self.create(project, model, effort, agent, intro="\n\n".join(parts),
-                              access=pack.get("access"), branch=branch, cwd=cwd)
+                              access=pack.get("access"), branch=branch, cwd=cwd, branch_owned=branch_owned)
         title = str(pack.get("title") or "").strip()
         if title:
             self.update(session.id, title=title[:120])
@@ -2537,6 +2546,8 @@ class Bridge:
 
     async def delete(self, sid: str) -> None:
         session = self.get(sid)
+        cwd = session.row.get("cwd")
+        branch_owned = bool(session.row.get("branch_owned"))
         await session.term_kill()
         await session.close()
         self.db.execute("UPDATE sessions SET archived = 1, resume_at = NULL WHERE id = ?", (sid,))
@@ -2546,6 +2557,48 @@ class Bridge:
         shutil.rmtree(os.path.join(FILES_DIR, sid), ignore_errors=True)
         self.sessions.pop(sid, None)
         self.publish({"session": sid, "kind": "deleted"})
+        try:
+            await self._cleanup_session_worktree(sid, cwd, branch_owned)
+        except Exception:  # noqa: BLE001
+            log.exception("[%s] worktree cleanup", sid)
+
+    def _active_worktree_state(self) -> tuple[set[str], set[str]]:
+        """(realpath папок cwd активных сессий, имена веток активных сессий)."""
+        rows = self.db.execute("SELECT cwd, branch FROM sessions WHERE archived = 0").fetchall()
+        cwds = {os.path.realpath(r["cwd"]) for r in rows if r["cwd"]}
+        branches = {r["branch"] for r in rows if r["branch"]}
+        return cwds, branches
+
+    async def _cleanup_session_worktree(self, sid: str, cwd: str | None, branch_owned: bool) -> dict | None:
+        """Если удалённая сессия жила в своём worktree и он больше никем не занят — убрать, когда чисто и всё слито."""
+        if not cwd or not projects.is_managed_worktree(cwd):
+            return None
+        active_cwds, active_branches = self._active_worktree_state()
+        if os.path.realpath(cwd) in active_cwds:
+            return None
+        delete_branch = branch_owned or projects.is_auto_worktree_dir(cwd)
+        res = await asyncio.to_thread(projects.cleanup_worktree, cwd,
+                                      delete_branch=delete_branch, active_branches=active_branches)
+        if res.get("removed_worktree"):
+            log.info("[%s] cleaned worktree %s (branch=%s)", sid, cwd, res.get("removed_branch") or "-")
+        elif res.get("reason") not in ("not_managed", "skipped"):
+            log.info("[%s] kept worktree %s (%s)", sid, cwd, res.get("reason"))
+        return res
+
+    async def _gc_worktrees(self) -> list[dict]:
+        """Фоновая уборка чистых и вмерженных worktree от архивных/осиротевших сессий."""
+        active_cwds, active_branches = self._active_worktree_state()
+        rows = self.db.execute("SELECT cwd, branch_owned FROM sessions WHERE archived = 1").fetchall()
+        archived_owned: dict[str, bool] = {}
+        for r in rows:
+            if not r["cwd"]:
+                continue
+            real = os.path.realpath(r["cwd"])
+            archived_owned[real] = archived_owned.get(real, False) or bool(r["branch_owned"])
+        cleaned = await asyncio.to_thread(projects.gc_worktrees, active_cwds, archived_owned, active_branches)
+        for item in cleaned:
+            log.info("[gc] cleaned worktree %s (branch=%s)", item["cwd"], item.get("removed_branch") or "-")
+        return cleaned
 
     # ── файлы сессии: DATA/files/<сессия>/<fid>-<имя> ───────────────────────
 
@@ -2668,6 +2721,12 @@ class Bridge:
             except Exception:  # noqa: BLE001
                 log.exception("auto compact")
             now = time.monotonic()
+            if self._last_wt_gc == 0.0 or now - self._last_wt_gc >= WORKTREE_GC_SEC:
+                self._last_wt_gc = now
+                try:
+                    await self._gc_worktrees()
+                except Exception:  # noqa: BLE001
+                    log.exception("worktree gc")
             for session in list(self.sessions.values()):
                 if (session.client and session.status == "idle" and not session.pending
                         and now - session.last_active > IDLE_CLOSE_SEC):

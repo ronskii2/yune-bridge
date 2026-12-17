@@ -181,6 +181,8 @@ Environment=PATH=$PATH
 Environment=YUNE_LANG=$UI
 Restart=always
 RestartSec=10
+# OOM одного дочернего процесса агента (например, Playwright/Chromium или тестов) не должен валить весь мост и остальные сессии
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

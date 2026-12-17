@@ -920,11 +920,13 @@ async def main() -> None:
     _sessions.LOCAL_BRIDGE = {"socket": SOCKET, "token": TOKEN}
     log.info("listening on %s%s", SOCKET, "" if TOKEN else " — NO TOKEN (CLAUDE_BRIDGE_TOKEN is not set)")
     sweeper = asyncio.create_task(bridge.sweep())
+    recoverer = asyncio.create_task(bridge.recover_interrupted())
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
+    recoverer.cancel()
     sweeper.cancel()
     await bridge.shutdown()
     await runner.cleanup()

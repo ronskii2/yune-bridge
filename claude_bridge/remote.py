@@ -242,6 +242,7 @@ class Tunnel:
     async def run(self) -> None:
         runner = await self.start_local()
         sweeper = asyncio.create_task(self.bridge.sweep())
+        recoverer = asyncio.create_task(self.bridge.recover_interrupted())
         from . import awake          # пока сессия работает — машина не засыпает (выключить: "keep_awake": false)
         keeper = asyncio.create_task(awake.watch(self.bridge)) if self.cfg.get("keep_awake", True) else None
         delay = 2
@@ -292,6 +293,7 @@ class Tunnel:
                         pass
                     delay = min(delay * 2, 60)
         finally:
+            recoverer.cancel()
             sweeper.cancel()
             if keeper:
                 keeper.cancel()

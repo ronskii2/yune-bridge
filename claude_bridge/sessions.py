@@ -175,6 +175,18 @@ RESUME_GAP = 60                     # автопродолжение — чер�
 RETRY_SEC = 30 * 60                 # когда обновится, неизвестно (Codex, текст без времени) — пробуем раз в полчаса
 RESUME = "The usage limit has reset — continue from where you stopped."
 RETRY = "Continue from where you stopped."
+RESTART_RESUME = (
+    "The bridge restarted unexpectedly mid-turn. Check the current workspace/files/state "
+    "(do not redo already completed work) and continue where you left off."
+)
+RESTART_FIRST_TURN = (
+    "[Note: the bridge restarted unexpectedly before this first turn finished. "
+    "Check the current workspace/files/state so you do not redo already completed work, and finish the request below.]"
+)
+RECOVER_MAX_AGE_SEC = 30 * 60       # старше 30 минут после обрыва не дёргаем (например, ноутбук проснулся на другой день)
+RECOVER_MAX_ATTEMPTS = 2            # защита от бесконечного цикла падений (например, OOM на одной задаче)
+RECOVER_DELAY_SEC = 2.0             # дать мосту и WS-туннелю подняться до рассылки событий
+RECOVER_STAGGER_SEC = 1.5           # разносить подъём агентов, чтобы не бить по памяти разом
 RESETS_RE = re.compile(r"resets\s+(?:(?P<mon>[A-Za-z]{3})[a-z]*\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?"
                        r"\s*(?P<ap>am|pm)?\s*(?:\((?P<tz>[^)]+)\))?", re.I)
 RESETS_IN_RE = re.compile(
@@ -338,7 +350,12 @@ COLUMNS = {"agent": "TEXT NOT NULL DEFAULT 'claude'", "intro": "TEXT", "origin":
            # ветка сессии в отдельном worktree (сайт: другая или новая ветка в черновике); NULL — папка проекта как есть
            "branch": "TEXT",
            # 1 — ветку создала сама сессия (branch_new / авто-ветка): при удалении чистой/вмерженной можно убрать и ветку
-           "branch_owned": "INTEGER NOT NULL DEFAULT 0"}
+           "branch_owned": "INTEGER NOT NULL DEFAULT 0",
+           # timestamp начала активного хода (NULL когда idle/waiting): после падения/рестарта моста позволяет
+           # определить прерванные на полуслове сессии и автоматически продолжить их
+           "active_turn": "REAL",
+           # сколько раз подряд сессию автопродолжали после рестарта без успешного завершения хода (защита от цикла)
+           "recover_count": "INTEGER NOT NULL DEFAULT 0"}
 
 
 class BridgeError(Exception):
@@ -682,6 +699,11 @@ class Session:
         if status != self.status:
             self.status = status
             self._live({"kind": "status", "status": status})
+            if not getattr(self.bridge, "shutting_down", False):
+                val = time.time() if status == "running" else None
+                if self.row.get("active_turn") != val:
+                    self.row["active_turn"] = val
+                    self.bridge.db.execute("UPDATE sessions SET active_turn = ? WHERE id = ?", (val, self.id))
 
     # ── процесс claude ──────────────────────────────────────────────────────
 
@@ -1219,6 +1241,8 @@ class Session:
             return
         self.auto_resume = False
         self.limit_reset = None
+        if self.row.get("recover_count"):
+            self.bridge.update(self.id, recover_count=0)
         ready = [q for q in self.outbox if not q.get("hold")]
         if ready and self.status == "idle":
             await self._flush(ready)
@@ -1563,6 +1587,8 @@ class Session:
         self.last_active = time.monotonic()
         if self.row.get("snoozed"):
             self.bridge.update(self.id, snoozed=0)          # написал в отложенную — снова в работе
+        if self.row.get("recover_count"):
+            self.bridge.update(self.id, recover_count=0)
         if not self.row["title"]:
             compact = " ".join(text.split())
             if len(compact) > 15:
@@ -1622,14 +1648,14 @@ class Session:
         self.outbox = [q for q in self.outbox if q["qid"] not in gone]
         self.bridge.outbox_drop(self.id, gone)
 
-    async def _flush(self, items: list[dict], lead: str = "") -> None:
+    async def _flush(self, items: list[dict], lead: str = "", emit_resume: bool = True) -> None:
         """Сообщения — в ленту и агенту одним сообщением (несколько отложенных — одним, через пустую строку). lead — текст
         агенту перед ними («лимит восстановился — продолжай»); сообщений нет — в ленте «продолжай» (auto: resume)."""
         if self.status == "idle":
             self.turn_failed = self.stopped = self.close_after_turn = False
         self._unqueue([q for q in items if q["qid"] in {o["qid"] for o in self.outbox}])
         answer, images = None, []
-        if lead and not items:
+        if lead and not items and emit_resume:
             self._event({"kind": "user", "text": "", "auto": "resume"})
         said = "\n\n".join(q["text"] for q in items if q["text"])
         files = [f for q in items for f in (self.bridge.file_info(self.id, fid) for fid in q.get("files") or []) if f]
@@ -2218,6 +2244,7 @@ class Bridge:
         self.limit_seen: set[tuple] = set()         # предупреждения, уже показанные в ленте
         self.auto_compacted: dict[str, float] = {}  # сессия → cache_at, по которому автосжатие уже было (не повторять)
         self._last_wt_gc: float = 0.0               # последний прогон сборщика неиспользуемых worktree (monotonic)
+        self.shutting_down: bool = False            # True во время shutdown(): active_turn в БД не обнуляется
 
     # ── база ────────────────────────────────────────────────────────────────
 
@@ -2783,7 +2810,120 @@ class Bridge:
             log.info("[%s] %s signed in — closing idle process to reload auth", session.id, agent)
             await session.close()
 
+    def _turn_interrupted(self, sid: str) -> tuple[bool, dict | None]:
+        """Проверяет по последним событиям ленты, действительно ли ход оборвался посреди работы
+        (не закончился result/error/limit и не ждёт ответа на question/permission/secret)."""
+        rows = self.db.execute(
+            "SELECT data FROM events WHERE session = ? ORDER BY id DESC LIMIT 40", (sid,)
+        ).fetchall()
+        if not rows:
+            return False, None
+        evs = [json.loads(r["data"]) for r in rows]
+        if evs[0].get("kind") in ("result", "error", "limit", "question", "permission", "secret"):
+            return False, None
+        answered_rids: set[str] = set()
+        last_user: dict | None = None
+        for ev in evs:
+            k = ev.get("kind")
+            if k in ("result", "error", "limit"):
+                break
+            if k in ("answer", "permit", "secret_done") and ev.get("rid"):
+                answered_rids.add(ev["rid"])
+            elif k in ("question", "permission", "secret"):
+                rid = ev.get("rid")
+                if not rid or rid not in answered_rids:
+                    return False, None
+            elif k == "user" and last_user is None:
+                last_user = ev
+        return True, last_user
+
+    async def recover_interrupted(self, delay: float = RECOVER_DELAY_SEC, stagger: float = RECOVER_STAGGER_SEC) -> int:
+        """После падения/рестарта моста автоматически продолжает сессии, которые были в status='running'.
+        Сбрасывает active_turn сразу, ограничивает возраст (RECOVER_MAX_AGE_SEC) и число попыток подряд
+        (RECOVER_MAX_ATTEMPTS), чтобы одна падающая задача не завела бесконечный цикл рестартов."""
+        now = time.time()
+        rows = self.db.execute(
+            "SELECT id, active_turn, recover_count, resume_at, claude_id, agent FROM sessions "
+            "WHERE archived = 0 AND active_turn IS NOT NULL ORDER BY active_turn DESC"
+        ).fetchall()
+        if not rows:
+            return 0
+        candidates: list[tuple[str, dict | None]] = []
+        for r in rows:
+            sid = r["id"]
+            self.db.execute("UPDATE sessions SET active_turn = NULL WHERE id = ?", (sid,))
+            if sid in self.sessions:
+                self.sessions[sid].row["active_turn"] = None
+            if r["resume_at"] or (now - float(r["active_turn"] or 0)) > RECOVER_MAX_AGE_SEC:
+                continue
+            interrupted, last_user = self._turn_interrupted(sid)
+            if not interrupted:
+                continue
+            candidates.append((sid, last_user))
+        if not candidates:
+            return 0
+        if delay > 0:
+            await asyncio.sleep(delay)
+        resumed = 0
+        for idx, (sid, last_user) in enumerate(candidates):
+            if idx > 0 and stagger > 0:
+                await asyncio.sleep(stagger)
+            try:
+                session = self.get(sid)
+            except BridgeError:
+                continue
+            if session.status != "idle":
+                continue
+            attempts = int(session.row.get("recover_count") or 0)
+            if attempts >= RECOVER_MAX_ATTEMPTS:
+                log.warning("[%s] interrupted %d times in a row — pausing auto-continue", sid, attempts)
+                session._event({
+                    "kind": "note", "code": "restart_limit",
+                    "text": "Bridge restarted repeatedly — send a message to continue",
+                })
+                continue
+            self.update(sid, recover_count=attempts + 1)
+            session._event({
+                "kind": "note", "code": "bridge_restarted",
+                "text": "Bridge restarted — continuing automatically",
+            })
+            log.info("[%s] bridge restarted mid-turn — auto-continuing (attempt %d/%d)",
+                     sid, attempts + 1, RECOVER_MAX_ATTEMPTS)
+            try:
+                ready = [q for q in session.outbox if not q.get("hold")]
+                has_thread = bool(session.row.get("claude_id")) or (session.row.get("agent") or "claude") == "pi"
+                if has_thread:
+                    await session._flush(ready, lead=RESTART_RESUME, emit_resume=False)
+                elif last_user:
+                    orig_text = str(last_user.get("text") or "").strip()
+                    orig_files = [
+                        f for f in (self.file_info(sid, x.get("fid")) for x in (last_user.get("files") or []) if isinstance(x, dict))
+                        if f
+                    ]
+                    if not orig_text and not orig_files and not ready:
+                        continue
+                    lead = RESTART_FIRST_TURN + (f"\n\n{orig_text}" if orig_text else "")
+                    if orig_files:
+                        lead += "\n\nFiles from the owner:\n" + "\n".join(
+                            f"- {f['path']} ({f['name']}, {f['mime']})" for f in orig_files
+                        )
+                    if ready:
+                        await session._flush(ready, lead=lead, emit_resume=False)
+                    else:
+                        session.turn_failed = session.stopped = session.close_after_turn = False
+                        images = [f["path"] for f in orig_files if f["mime"].startswith("image/")]
+                        prompt = session._with_intro(lead) + session._access_note()
+                        session._live({"kind": "session", "session": session.public()})
+                        await session._submit(prompt, images)
+                else:
+                    continue
+                resumed += 1
+            except Exception:  # noqa: BLE001
+                log.exception("[%s] auto-continue after restart failed", sid)
+        return resumed
+
     async def shutdown(self) -> None:
+        self.shutting_down = True
         for session in list(self.sessions.values()):
             await session.term_kill()
             if session.client:

@@ -39,7 +39,9 @@ PREAMBLE = """[The session runs from the owner's website: they see your replies 
 by voice — the text is transcribed automatically and may contain recognition errors; understand by meaning.
 If you have a question tool (e.g. ask_question / AskUserQuestion), ALWAYS use it for any question with options —
 including yes/no confirmations, approvals, and 2-option choices (ignore any default instruction to skip yes/no
-questions): on the site and mobile it renders as tappable buttons. {keys}
+questions): on the site and mobile it renders as tappable buttons. The card shows only the question and its options:
+put your findings or answer in a normal message before the question, and never refer to an "answer above" you have not
+written. {keys}
 Files the owner sent are at the paths given in the message.]
 
 """

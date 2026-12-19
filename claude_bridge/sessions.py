@@ -20,6 +20,8 @@
 
 Мышление в ленту не идёт (владелец, 15.11.2026: мысли — внутри агента, на сайте — только то, что он говорит): Claude
 Code получает его скрытым (thinking display omitted) — сводку мышления ни API, ни мост не гоняют.
+Исключение — блок мышления с пометкой narration: это фраза агента для человека, её Claude Code иногда отдаёт
+блоком мышления (19.12.2026) — в ленту событием text (_is_narration).
 
 Только вживую (в базу не пишутся): delta — текст ответа по мере набора: add — дописанное с позиции at, раз в
 DELTA_FULL_SEC — text целиком (подключились посреди ответа — догоняют по нему); status — idle/running/waiting,
@@ -62,6 +64,7 @@ OpenCode, Cursor и другие (agents.ACP, acp_session.AcpSession) — та �
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import json
 import logging
@@ -81,6 +84,10 @@ from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, 
                               PermissionResultDeny, create_sdk_mcp_server, tool)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent, SystemMessage, TextBlock,
                                     ToolResultBlock, ToolUseBlock, UserMessage)
+try:                                 # старый SDK без блоков мышления — пересказов тоже нет
+    from claude_agent_sdk.types import ThinkingBlock
+except ImportError:  # pragma: no cover
+    ThinkingBlock = None
 try:                                 # мост на ПК может стоять со старым SDK — без событий лимита
     from claude_agent_sdk.types import RateLimitEvent
 except ImportError:  # pragma: no cover
@@ -98,11 +105,13 @@ CLI = agents.CLAUDE_CLI
 # Процесс claude — ~300 МБ; кеш промпта у API живёт 5 минут, держать процесс дольше — только память (15.11.2026)
 IDLE_CLOSE_SEC = 10 * 60
 BG_MAX_SEC = 6 * 3600
-# Авто-уборка чистых и вмерженных worktree архивных/осиротевших сессий: на старте (первый тик sweep) и раз в 6 часов
-WORKTREE_GC_SEC = max(60, int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_GC_SEC") or 6 * 3600))
+# Авто-уборка чистых и вмерженных worktree архивных/осиротевших сессий: на старте (первый тик sweep) и раз в час
+# (было 6 часов: при сроке простоя 3 часа копия жила бы до 9)
+WORKTREE_GC_SEC = max(60, int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_GC_SEC") or 3600))
 # У открытой сессии, которая столько молчит, чистый вмерженный worktree тоже убираем (копия репозитория — сотни МБ);
-# напишут в неё — Session.ensure_cwd вернёт папку на место. 0 — не убирать
-WORKTREE_IDLE_SEC = int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_IDLE_SEC") or 24 * 3600)
+# напишут в неё — Session.ensure_cwd вернёт папку на место. 0 — не убирать. 3 часа (19.12.2026): при сутках копии
+# 10–15 задач в день держали 4–5 ГБ и дважды подряд доводили диск сервера до 93%
+WORKTREE_IDLE_SEC = int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_IDLE_SEC") or 3 * 3600)
 # Облачная проверка /code-review ultra (Session.ultrareview): находки Claude Code присылает в сессию сам (task-notification)
 # — пока она идёт, процесс не гасим; дольше этого не ждём (у «claude ultrareview» по умолчанию 45 минут)
 REVIEW_MAX_SEC = 60 * 60
@@ -455,6 +464,19 @@ def match_answers(questions: list, answers: dict) -> dict:
         out[text] = left.pop(key)
     out.update(left)
     return out
+
+
+def _is_narration(block) -> bool:
+    """Блок мышления-пересказ: мышление сессия получает скрытым (display omitted — пустой текст), а фразы для человека
+    Claude Code иногда присылает таким же блоком с текстом и подписью с меткой «narration» (19.12.2026, Claude Code
+    2.1.353). Подпись — base64 protobuf; настоящие мысли (локальные модели присылают их с текстом) помечены «thinking»
+    и в ленту не идут — по решению владельца от 15.11.2026."""
+    if ThinkingBlock is None or not isinstance(block, ThinkingBlock) or not (block.thinking or "").strip():
+        return False
+    try:
+        return b"narration" in base64.b64decode((block.signature or "") + "==")
+    except (ValueError, TypeError):
+        return False
 
 
 def _trim(value, limit: int = TRIM):
@@ -1094,6 +1116,11 @@ class Session:
                                  **({"uuid": msg_uuid} if msg_uuid else {})})
                     if not parent:
                         self._delta_reset()
+                elif _is_narration(block):
+                    # пересказ для человека: Claude Code иногда отдаёт промежуточную фразу («Освободил 2 ГБ, дальше
+                    # смотрю…») блоком мышления с пометкой narration — это речь агента, не мысли; в ленту текстом
+                    self._event({"kind": "text", "text": block.thinking.strip(), "parent": parent,
+                                 **({"uuid": msg_uuid} if msg_uuid else {})})
                 elif isinstance(block, ToolUseBlock):
                     self._event({"kind": "tool", "tid": block.id, "name": block.name, "input": _trim(block.input),
                                  "parent": parent, **({"uuid": msg_uuid} if msg_uuid else {})})

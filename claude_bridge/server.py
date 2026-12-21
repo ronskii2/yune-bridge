@@ -271,8 +271,9 @@ def make_app(bridge: Bridge) -> web.Application:
 
     async def agent_update(request):
         agent = request.match_info["agent"]
-        # идёт ход этого агента — не трогаем (обновление подменило бы CLI под работающей сессией); сайт повторит позже
-        if any((x.row.get("agent") or "claude") == agent and x.status != "idle" for x in bridge.sessions.values()):
+        # идёт ход этого агента — не трогаем (обновление подменило бы CLI под работающей сессией); сайт повторит позже.
+        # waiting (сессия ждёт ответа на вопрос/разрешение, в т.ч. отложенная) обновлению не мешает
+        if any((x.row.get("agent") or "claude") == agent and x.status == "running" for x in bridge.sessions.values()):
             return _json({"ok": False, "error": "busy"}, 409)
         try:
             return _json({"ok": True, **await agents.update(agent)})
@@ -599,7 +600,11 @@ def make_app(bridge: Bridge) -> web.Application:
             elif name == "shellstop":
                 await session.shell_stop(str(body.get("shid") or ""))
             elif name == "snooze":
-                bridge.update(session.id, snoozed=1 if body.get("on") else 0)
+                on = bool(body.get("on"))
+                bridge.update(session.id, snoozed=1 if on else 0)
+                # отложенную сессию (не в активном ходе) гасим: иначе процесс в waiting остаётся висеть в памяти
+                if on and session.status != "running":
+                    await session.close()
             elif name == "rename":
                 title = " ".join(str(body.get("title") or "").split())[:120]
                 if not title:

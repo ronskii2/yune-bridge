@@ -2948,6 +2948,12 @@ class Bridge:
                 except Exception:  # noqa: BLE001
                     log.exception("worktree gc")
             for session in list(self.sessions.values()):
+                if (session.client and session.row.get("snoozed") and session.status == "waiting"
+                        and not any(k == "payment" for k, _ in session.pending.values())
+                        and now - session.last_active > IDLE_CLOSE_SEC):
+                    log.info("[%s] snoozed and waiting — closing", session.id)
+                    await session.close()
+                    continue
                 if (session.client and session.status == "idle" and not session.pending
                         and now - session.last_active > IDLE_CLOSE_SEC):
                     if session.review:          # облачная проверка: её находки придут только в живой процесс

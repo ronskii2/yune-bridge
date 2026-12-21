@@ -158,6 +158,7 @@ def codex_context_window() -> int:
 _models: dict[str, list[dict]] = {}
 _current: dict[str, str] = {}           # модель, которую агент сам назвал текущей (ACP currentModelId / configOptions)
 _current_effort: dict[str, str] = {}    # уровень размышлений по умолчанию (ACP thought_level)
+_claude_version: str | None = None      # версия CLI, для которой последний раз получили список моделей Claude Code
 
 
 def _model(mid, name=None, efforts=(), resolved=None) -> dict:
@@ -184,15 +185,18 @@ def remember_claude(found: list) -> None:
                                for m in found or [] if isinstance(m, dict) and m.get("value")])
 
 
-async def claude_probe() -> None:
+async def claude_probe() -> bool:
     """Список моделей Claude Code — из его initialize: процесс поднимается без запроса к модели."""
     from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
     client = ClaudeSDKClient(ClaudeAgentOptions(cli_path=CLAUDE_CLI, cwd=HOME))
     try:
         await asyncio.wait_for(client.connect(), PROBE_TIMEOUT)
-        remember_claude(((await client.get_server_info()) or {}).get("models") or [])
+        found = ((await client.get_server_info()) or {}).get("models") or []
+        remember_claude(found)
+        return bool(found)
     except Exception as e:  # noqa: BLE001
         log.info("claude: model list: %s", e)
+        return False
     finally:
         try:
             await client.disconnect()
@@ -538,8 +542,10 @@ async def status(agent: str, fresh: bool = False) -> dict:
                 info["installed"] = True
                 info["version"] = (re.search(r"\d+\.\d+\.\d+", out) or [None])[0]
         if info["installed"] and agent == "claude":
-            if fresh or agent not in _models:
-                await claude_probe()
+            global _claude_version
+            if fresh or agent not in _models or (info["version"] and info["version"] != _claude_version):
+                if await claude_probe():
+                    _claude_version = info["version"]
             code, out = await _run(cli, "auth", "status")
             try:
                 data = json.loads(out)

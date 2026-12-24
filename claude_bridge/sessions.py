@@ -970,6 +970,11 @@ class Session:
         # локальная модель (Ollama, LM Studio): тот же Claude Code с адресом API локального сервера, без облачного входа;
         # мышление — как решит сервер модели (adaptive и уровни — параметры облачного API)
         local = local_models.is_local(r["model"])
+        extra = {"chrome": None} if self.bridge.chrome else {}
+        if not self.rules:
+            # без флага Claude Code отказывает set_permission_mode("bypassPermissions") для сессии, стартовавшей в
+            # default/auto; сам по себе bypass он не включает, но позволяет поднять режим на ходу без рассинхрона
+            extra["allow-dangerously-skip-permissions"] = None
         return ClaudeAgentOptions(
             cli_path=CLI, cwd=r["cwd"], model=_model_arg(r["model"]), effort=None if local else r["effort"] or None,
             env=local_models.claude_env(r["model"]),
@@ -989,7 +994,7 @@ class Session:
             max_buffer_size=64 * 1024 * 1024,
             # Claude в Chrome (переключатель машины в окне лимитов, владелец 20.11.2026): без флага сессия Chrome не видит,
             # даже когда расширение стоит; действует с нового процесса
-            extra_args={"chrome": None} if self.bridge.chrome else {},
+            extra_args=extra,
             # скиллы Yune — плагином «yune» (yune:<имя>): имя и описание, текст — инструментом skill (yune_plugin)
             plugins=[{"type": "local", "path": self.plugin_dir}] if getattr(self, "plugin_dir", None) else [],
             resume=r["claude_id"] or None, stderr=lambda line: log.debug("[%s] %s", self.id, line))
@@ -1012,6 +1017,7 @@ class Session:
     async def close(self) -> None:
         async with self.lock:
             self.close_after_turn = False
+            self.restart_after_turn = False
             client, self.client = self.client, None
             reader, self.reader = self.reader, None
             if reader:
@@ -1618,11 +1624,13 @@ class Session:
         try:
             await client.set_permission_mode(self._sdk_mode())
         except Exception as e:  # noqa: BLE001
-            # старый CLI не умеет менять режим на ходу — хук и can_use_tool всё равно смотрят на новый режим; режим
-            # SDK (bypass → default) — с перезапуском процесса, когда ход закончится
+            # CLI не смог сменить режим на ходу — хук и can_use_tool всё равно смотрят на новый режим,
+            # а процесс перезапустим, когда ход закончится (чтобы режим CLI не расходился с базой)
             log.info("[%s] set_permission_mode: %s", self.id, e)
             if self.status == "idle":
                 await self.close()
+            else:
+                self.restart_after_turn = True
 
     def _access_note(self) -> str:
         """Режим доступа — агенту в конце сообщения, когда поменялся (в ленту не попадает). Новая сессия в полном

@@ -57,7 +57,7 @@ uvx yune install        # または: pip install yune && yune install
 npx yune-sh install     # または: npm i -g yune-sh && yune install
 ```
 
-インストーラーはこのリポジトリのリリースアーカイブを取得し、**内容の SHA-256 ハッシュと SLH-DSA 署名を検証**したうえで `~/.yune-bridge-app` に仮想環境を構築します。ワンタイムコードでマシンをペアリングし、自動起動（`launchd` / `systemd --user` / Windows タスクスケジューラ）を登録します。Python 3.11 以上が必要です。`curl -fsSL https://yune.jp/connect/install | sh` も同一スクリプトを実行します。
+インストーラーはこのリポジトリのリリースアーカイブを取得し、**内容の SHA-256 ハッシュを検証**したうえで、専用の Python とともに `~/.yune-bridge-app` に導入します。ワンタイムコードでマシンをペアリングし、自動起動（`launchd` / `systemd --user` / Windows タスクスケジューラ）を登録します。マシン側に Python は不要です。以降の自動更新には、SLH-DSA によるリリース署名も必須です。`curl -fsSL https://yune.jp/connect/install | sh` も同一スクリプトを実行します。
 
 git チェックアウトからの手動起動:
 
@@ -109,7 +109,8 @@ git チェックアウトから起動したブリッジは自動更新を行い�
 ## セキュリティと日次 CVE 監査
 
 - **マシン構成と CVE 照合。** 導入済みパッケージ・Docker メタデータ・公開ポート・SSH 設定・耐量子 TLS/SSH 対応状況を収集し、OSV・CISA KEV・Ubuntu USN・`oss-security` のアドバイザリと毎日照合します。実際に導入しているソフトウェアに影響する新規脆弱性だけを通知します。
-- **ハイブリッド耐量子 TLS。** `yune.jp` へのアウトバウンド通信は、システムの OpenSSL が対応している場合にハイブリッド耐量子鍵交換（`X25519MLKEM768`）をネゴシエートします。
+- **ハイブリッド耐量子 TLS。** `yune.jp` へのアウトバウンド通信は、どのマシンでもハイブリッド耐量子鍵交換（`X25519MLKEM768`）を使用します。ブリッジは OpenSSL 3.5 以上を含む専用の Python（[python-build-standalone](https://github.com/astral-sh/python-build-standalone)）で動作します。古い OpenSSL を検出すると、この Python を取得して署名済みリリースに固定された SHA-256 と照合し、新しい環境を並行して構築・検証したうえで、実行中のセッションがないときに切り替えます。失敗した場合は従来の環境を維持します（`claude_bridge/runtime.py`）。
+- **依存パッケージの固定。** Python パッケージは `requirements.txt` でバージョンとハッシュを固定しており、リリース署名の対象に含まれます。
 
 ## バージョン検証と署名
 

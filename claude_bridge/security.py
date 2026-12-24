@@ -569,6 +569,15 @@ def _mac_app(name: str) -> str | None:
     return None
 
 
+def _renew() -> dict:
+    """Мост меняет себе Python сам (runtime.py): в работе — исправлять человеку нечего; failed — сайт покажет почему."""
+    try:
+        from . import runtime
+        return {"needed": runtime.needed(), **runtime.STATE}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _bridge_remote() -> bool:
     """Мост ходит к сайту через Интернет (TLS Python) — или он на том же сервере (сокет / loopback), и TLS не нужен."""
     try:
@@ -627,7 +636,7 @@ def _age_keys() -> dict | None:
 async def _pq() -> dict:
     system = platform.system()
     out: dict = {"python_tls": {"version": ssl.OPENSSL_VERSION, "info": list(ssl.OPENSSL_VERSION_INFO[:3]),
-                                "remote": _bridge_remote()}}
+                                "remote": _bridge_remote(), "renew": _renew()}}
     code, text = await _run("ssh", "-V", timeout=15, stderr=True)
     if code != 127:
         code, kex = await _run("ssh", "-Q", "kex", timeout=15)

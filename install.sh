@@ -3,7 +3,7 @@
 #   curl -fsSL https://yune.jp/connect/install | sh
 # или прямо из открытого репозитория (последний релиз):
 #   curl -fsSL https://raw.githubusercontent.com/ronskii2/yune-bridge/main/install.sh | sh
-# Ставит мост в ~/.yune-bridge-app (свой Python venv), привязывает машину кодом (ввести в «Подключениях») и включает
+# Ставит мост в ~/.yune-bridge-app (со своим Python — на машине он не нужен), привязывает машину кодом (ввести в «Подключениях») и включает
 # автозапуск: launchd на Mac, systemd --user на Linux. Повторный запуск обновляет мост и не просит код заново.
 # Архив — релиз GitHub (тег = сборка) или с сайта; хеш содержимого сверяется со сборкой (python -m claude_bridge.update).
 set -e
@@ -25,9 +25,12 @@ msg() {
     ja:noagent) echo "注意: Claude Code も Codex も見つかりません。どちらかをインストールすれば、ブリッジが自動で認識します。" ;;
     en:noagent) echo "Note: neither Claude Code nor Codex was found — install at least one, the bridge will pick it up." ;;
     ru:noagent) echo "Внимание: ни Claude Code, ни Codex не найдены — поставьте хотя бы один, мост увидит его сам." ;;
-    ja:download) echo "ブリッジをダウンロード中: $2" ;;
-    en:download) echo "Downloading the bridge: $2" ;;
-    ru:download) echo "Скачиваю мост: $2" ;;
+    ja:badpython) echo "Python のアーカイブがハッシュの検証に通りませんでした" ;;
+    en:badpython) echo "The Python archive failed the hash check" ;;
+    ru:badpython) echo "Архив Python не прошёл проверку хеша" ;;
+    ja:download) echo "ダウンロード中: $2" ;;
+    en:download) echo "Downloading: $2" ;;
+    ru:download) echo "Скачиваю: $2" ;;
     ja:done_mac) echo "完了: ブリッジを起動しました。ログイン時に自動で起動します。ログ: ~/.yune-bridge/bridge.log" ;;
     en:done_mac) echo "Done: the bridge is running and starts at login. Log: ~/.yune-bridge/bridge.log" ;;
     ru:done_mac) echo "Готово: мост запущен и стартует сам при входе. Журнал: ~/.yune-bridge/bridge.log" ;;
@@ -44,28 +47,27 @@ APP="$HOME/.yune-bridge-app"
 # На Apple Silicon после переноса с Intel в PATH раньше /usr/bin может лежать x86_64-бинарь (/opt/local/bin/curl и т. п.):
 # zsh пропускает его при Bad CPU type, а /bin/sh падает. Ищем первый реально запускаемый python3 и curl.
 py_ok() { ( "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' ) >/dev/null 2>&1; }
-if [ -n "${PYTHON:-}" ]; then
-  PY="$PYTHON"
-else
-  PY=""
-  if py_ok python3; then
-    PY="python3"
+find_python() {
+  if [ -n "${PYTHON:-}" ]; then
+    PY="$PYTHON"
   else
-    _oldifs="$IFS"; IFS=:
-    for _d in $PATH /opt/homebrew/bin /usr/local/bin /usr/bin /Library/Frameworks/Python.framework/Versions/Current/bin; do
-      [ -n "$_d" ] || continue
-      if [ -x "$_d/python3" ] && py_ok "$_d/python3"; then
-        PY="$_d/python3"
-        break
-      fi
-    done
-    IFS="$_oldifs"
+    PY=""
+    if py_ok python3; then
+      PY="python3"
+    else
+      _oldifs="$IFS"; IFS=:
+      for _d in $PATH /opt/homebrew/bin /usr/local/bin /usr/bin /Library/Frameworks/Python.framework/Versions/Current/bin; do
+        [ -n "$_d" ] || continue
+        if [ -x "$_d/python3" ] && py_ok "$_d/python3"; then
+          PY="$_d/python3"
+          break
+        fi
+      done
+      IFS="$_oldifs"
+    fi
   fi
-fi
-if [ -z "$PY" ] || ! py_ok "$PY"; then
-  msg python >&2
-  exit 1
-fi
+  [ -n "$PY" ] && py_ok "$PY"
+}
 command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || \
   msg noagent
 
@@ -84,6 +86,66 @@ else
   IFS="$_oldifs"
 fi
 
+mkdir -p "$APP"
+cd "$APP"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# Свой Python моста: сборка с OpenSSL 3.5+ под процессор машины (python-build-standalone), sha256 — в этом файле.
+# Нет сборки под эту систему или не скачалась — Python машины, мост заменит его сам, когда сможет (runtime.py)
+# pins:begin (scripts/bridge/pins.py)
+PY_VERSION="3.13.18"
+PY_RELEASE="20261215"
+py_sha256() {
+  case "$1" in
+    aarch64-apple-darwin) echo d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8 ;;
+    x86_64-apple-darwin) echo f42a1c210e73a27dcbecb5bafc0ef6733b5d9f2606c73fc714ecef3e3428cfc0 ;;
+    x86_64-unknown-linux-gnu) echo ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7 ;;
+    aarch64-unknown-linux-gnu) echo 6ba18019c976442543df14609e3c8d32943a85dff417900cea3fc9290a61748d ;;
+    x86_64-unknown-linux-musl) echo f093e613b828749f8c2bfc7eee4196a0bb1f45604f505d98a48ebe1d4d536f1d ;;
+    aarch64-unknown-linux-musl) echo 4e693dc43ad086c61369faea8cb04d71fd146bf0b1b886a65f74ad26910046a8 ;;
+    armv7-unknown-linux-gnueabihf) echo 09432f6361955c30a31d7c2b0444f5c521f521721f1d4b78aa7de35729a6c392 ;;
+  esac
+}
+# pins:end
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+# терминал под Rosetta видит Intel — спрашиваем сам процессор
+[ "$OS" = Darwin ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && ARCH=arm64
+case "$ARCH" in arm64) ARCH=aarch64 ;; amd64) ARCH=x86_64 ;; armv7l) ARCH=armv7 ;; esac
+case "$OS" in
+  Darwin) TRIPLE="$ARCH-apple-darwin" ;;
+  Linux)
+    LIBC=gnu; if (ldd --version 2>&1 || true) | grep -qi musl; then LIBC=musl; fi
+    [ "$ARCH" = armv7 ] && LIBC="${LIBC}eabihf"
+    TRIPLE="$ARCH-unknown-linux-$LIBC" ;;
+  *) TRIPLE="" ;;
+esac
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+SHA="$(py_sha256 "$TRIPLE")"
+OWN="python-$PY_VERSION-$PY_RELEASE-$TRIPLE"
+PY=""
+if [ -z "${PYTHON:-}" ] && [ -n "$SHA" ]; then
+  if ! py_ok "$APP/$OWN/bin/python3" && [ -n "$CURL" ]; then
+    PY_TAR="https://github.com/astral-sh/python-build-standalone/releases/download/$PY_RELEASE/cpython-$PY_VERSION%2B$PY_RELEASE-$TRIPLE-install_only_stripped.tar.gz"
+    msg download "$PY_TAR"
+    if "$CURL" -fsSL --retry 2 "$PY_TAR" -o "$TMP/python.tar.gz"; then
+      if [ "$(sha256_of "$TMP/python.tar.gz")" != "$SHA" ]; then msg badpython >&2; exit 1; fi
+      tar -xzf "$TMP/python.tar.gz" -C "$TMP"
+      rm -rf "$OWN"
+      mv "$TMP/python" "$OWN"
+    fi
+  fi
+  if py_ok "$APP/$OWN/bin/python3"; then PY="$APP/$OWN/bin/python3"; fi
+fi
+if [ -z "$PY" ] && ! find_python; then
+  msg python >&2
+  exit 1
+fi
+
 if [ "$SOURCE" = "github" ]; then
   if [ -n "$BUILD" ]; then ZIP="$REPO/releases/download/$BUILD/yune-bridge.zip"
   else ZIP="$REPO/releases/latest/download/yune-bridge.zip"; fi
@@ -91,10 +153,6 @@ else
   ZIP="$SITE/connect/bridge.zip"
 fi
 
-mkdir -p "$APP"
-cd "$APP"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 msg download "$ZIP"
 if [ -n "$CURL" ]; then
   "$CURL" -fsSL "$ZIP" -o "$TMP/bridge.zip"
@@ -129,16 +187,24 @@ mv "$TMP/x/claude_bridge" "$TMP/x/requirements.txt" .
 if [ "$SOURCE" = "github" ]; then          # дальше мост обновляется только релизами GitHub (update.pinned)
   mkdir -p "$HOME/.yune-bridge" && echo github > "$HOME/.yune-bridge/update-source"
 fi
-# Пересоздаём .venv, если старое битое (перенос с Intel на Apple Silicon, удалённый Python после brew upgrade и т. п.)
-if ! ( py_ok .venv/bin/python && .venv/bin/python -m pip --version ) >/dev/null 2>&1; then
-  rm -rf .venv
-  "$PY" -m venv .venv
+# Окружение годится, если запускается (перенос с Intel на Apple Silicon, удалённый Python после brew upgrade) и его OpenSSL —
+# 3.5+: иначе связь с Yune без постквантовой защиты. Новое собираем рядом и ставим на место готовым.
+venv_ok() { ( .venv/bin/python -c 'import ssl, sys; sys.exit(0 if sys.version_info >= (3, 11) and ssl.OPENSSL_VERSION_INFO[:2] >= (3, 5) else 1)' \
+  && .venv/bin/python -m pip --version ) >/dev/null 2>&1; }
+ENV=.venv
+if ! venv_ok; then
+  ENV=.venv-next
+  rm -rf "$ENV"
+  "$PY" -m venv "$ENV"
 fi
 # Пакеты — с PyPI без настроек pip человека: чужой индекс в pip.conf (pypi.ngc.nvidia.com и т. п.), который не открывается,
-# вешал установку на повторах. Не вышло — ещё раз по его настройкам (своё зеркало, прокси)
-pipi() { .venv/bin/python -m pip install -q --isolated --index-url https://pypi.org/simple --retries 2 --timeout 20 "$@" || .venv/bin/python -m pip install -q "$@"; }
-pipi --upgrade pip >/dev/null
+# вешал установку на повторах. Не вышло — ещё раз по его настройкам (своё зеркало, прокси). Версии и хеши — в requirements.txt
+pipi() { "$ENV/bin/python" -m pip install -q --disable-pip-version-check --isolated --index-url https://pypi.org/simple --retries 2 --timeout 20 "$@" || "$ENV/bin/python" -m pip install -q --disable-pip-version-check "$@"; }
 pipi -r requirements.txt
+if [ "$ENV" != .venv ]; then
+  rm -rf .venv
+  mv "$ENV" .venv
+fi
 
 if [ ! -f "$HOME/.yune-bridge/config.json" ]; then
   .venv/bin/python -m claude_bridge.remote pair "$SITE" --no-wait   # ввода кода ждёт мост: команда не висит

@@ -42,7 +42,7 @@ APP = os.path.dirname(PKG)
 NAME = "claude_bridge"
 # модули моста — всё, что входит в сборку; новый модуль — сюда (иначе его не будет ни в архиве, ни в репозитории)
 PACKAGE = ("__init__.py", "acp.py", "acp_session.py", "agents.py", "awake.py", "codex_session.py", "context.py",
-           "envfile.py", "extension.py", "limits.py", "local_models.py", "local_tools.py", "mcp_stdio.py", "outside.py", "pi_session.py", "projects.py", "registry.py", "remote.py", "rewind.py", "rules.py", "security.py", "server.py", "sessions.py", "slhdsa.py",
+           "envfile.py", "extension.py", "limits.py", "local_models.py", "local_tools.py", "mcp_stdio.py", "outside.py", "pi_session.py", "projects.py", "registry.py", "remote.py", "rewind.py", "rules.py", "runtime.py", "security.py", "server.py", "sessions.py", "slhdsa.py",
            "update.py", "yune_plugin.py")
 REQUIREMENTS = "requirements.txt"
 REPO = "ronskii2/yune-bridge"
@@ -57,7 +57,7 @@ RELEASE_KEYS: tuple[str, ...] = (
 RELEASE_CTX = b"yune-bridge/release/v1"
 MANIFEST_RE = re.compile(rb"\Ayune-bridge release v1\nbuild ([0-9a-f]{12})\ncontent ([0-9a-f]{64})\nseq ([0-9]{1,15})\n\Z")
 BUILD_RE = re.compile(r"^[0-9a-f]{12}$")
-CAPS = ["update", "github"]
+CAPS = ["update", "github", "runtime"]
 IDLE_CHECK_SEC = 5
 PIP_TIMEOUT_SEC = 900
 DATA = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
@@ -345,15 +345,20 @@ def restart() -> None:
     """Перезапуск на месте: тот же интерпретатор и команда, папка моста — рабочая (python -m claude_bridge.remote).
     Mac и Linux — execv (тот же процесс для systemd и launchd); Windows — новый процесс, этот выходит: execv там не
     дружит с пробелами в пути (C:\\Users\\Имя Фамилия)."""
+    from . import runtime
     os.chdir(APP)
     args = [sys.executable, "-m", "claude_bridge.remote", "run"]
+    if runtime.swap():                    # готово новое окружение — мост стартует уже на нём
+        args[0] = runtime.venv_python(runtime.VENV)
     log.info("bridge updated — restarting")
     if os.name == "nt":
         import subprocess
+        if runtime.swap_later():
+            os._exit(0)
         subprocess.Popen(args, cwd=APP, close_fds=True,
                          creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
         os._exit(0)
-    os.execv(sys.executable, args)
+    os.execv(args[0], args)
 
 
 def main() -> None:

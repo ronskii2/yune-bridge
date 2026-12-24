@@ -7,16 +7,22 @@ def _ca_bundle() -> None:
     """Python с python.org на macOS: пока не запущен «Install Certificates.command», у OpenSSL нет корневых сертификатов —
     HTTPS к сайту падал CERTIFICATE_VERIFY_FAILED (unable to get local issuer certificate). Своего хранилища нет —
     сертификаты из certifi. Здесь, до импорта aiohttp: он создаёт SSL-контекст при импорте."""
+    path = os.environ.get("SSL_CERT_FILE") or ""
+    if path and (path == os.environ.get("YUNE_CA_BUNDLE") or not os.path.exists(path)):
+        del os.environ["SSL_CERT_FILE"]      # наш же путь от прежнего процесса: окружение могли заменить (runtime.py)
+    os.environ.pop("YUNE_CA_BUNDLE", None)
     if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
         return
     paths = ssl.get_default_verify_paths()
-    if paths.cafile or (paths.capath and os.path.isdir(paths.capath) and os.listdir(paths.capath)):
+    # папка сертификатов годится, только если в ней имена-хеши (abcd1234.0) — иначе OpenSSL в ней ничего не найдёт
+    if paths.cafile or (paths.capath and os.path.isdir(paths.capath)
+                        and any(n.endswith(".0") for n in os.listdir(paths.capath))):
         return
     try:
         import certifi
     except ImportError:
         return
-    os.environ["SSL_CERT_FILE"] = certifi.where()
+    os.environ["SSL_CERT_FILE"] = os.environ["YUNE_CA_BUNDLE"] = certifi.where()
 
 
 _ca_bundle()

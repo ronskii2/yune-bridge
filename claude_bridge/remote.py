@@ -24,12 +24,15 @@ host_dir — папка местного расширения (extension.py), н
                {"t": "update", "state": "waiting" | "failed", "error"?}   ход самообновления (update.py)
   сайт → мост  {"t": "update", "build", "source"?: "github"}  — сборка моста на сайте другая: обновиться, когда сессии
                затихнут (github — взять релиз открытого репозитория с этим тегом и сверить хеш)
+  мост → сайт  {"t": "runtime", "state": preparing | waiting | failed | done, …}  — замена Python моста (runtime.py)
+  сайт → мост  {"t": "runtime"}  — попробовать замену снова сейчас
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import base64
+import itertools
 import json
 import logging
 import os
@@ -223,6 +226,7 @@ class Tunnel:
         self.ws: aiohttp.ClientWebSocketResponse | None = None
         self.stop = asyncio.Event()
         self.updating: asyncio.Task | None = None
+        self.renew_now = asyncio.Event()      # «Повторить» с сайта — не ждать следующей попытки (runtime.py)
         self.restart = False                  # обновились — main() перезапустит мост на месте (update.restart)
 
     async def start_local(self) -> web.AppRunner:
@@ -245,6 +249,7 @@ class Tunnel:
         recoverer = asyncio.create_task(self.bridge.recover_interrupted())
         from . import awake          # пока сессия работает — машина не засыпает (выключить: "keep_awake": false)
         keeper = asyncio.create_task(awake.watch(self.bridge)) if self.cfg.get("keep_awake", True) else None
+        renewer: asyncio.Task | None = None
         delay = 2
         url = self.cfg["site"].replace("https://", "wss://").replace("http://", "ws://") + "/api/connections/link"
         headers = {"Authorization": f"Bearer {self.cfg['token']}", "X-Machine": self.cfg["machine_id"]}
@@ -258,13 +263,16 @@ class Tunnel:
                                                     compress=15) as ws:
                                 self.ws = ws
                                 delay = 2
-                                from . import agents, update
+                                from . import agents, runtime, update
                                 await ws.send_json({"t": "hello", "machine": {**agents.machine(), "name": self.cfg.get("name")},
                                                     "version": 1, "build": update.BUILD,
-                                                    "caps": [] if update.managed() else update.CAPS})
+                                                    "caps": [] if update.managed() else update.CAPS,
+                                                    "runtime": runtime.info()})
                                 log.info("connected to %s", self.cfg["site"])
                                 from . import sessions as _s, yune_plugin   # скиллы Yune — всем агентам машины
                                 asyncio.create_task(asyncio.to_thread(yune_plugin.sync_global, _s.YUNE_MCP))
+                                if renewer is None:
+                                    renewer = asyncio.create_task(self.keep_runtime())
                                 events = asyncio.create_task(self.forward_events(ws))
                                 try:
                                     async for msg in ws:
@@ -275,6 +283,8 @@ class Tunnel:
                                             elif req.get("t") == "update" and not self.updating:
                                                 self.updating = asyncio.create_task(self.self_update(
                                                     str(req.get("build") or ""), str(req.get("source") or "")))
+                                            elif req.get("t") == "runtime":
+                                                self.renew_now.set()
                                         elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
                                             break
                                 finally:
@@ -293,6 +303,8 @@ class Tunnel:
                         pass
                     delay = min(delay * 2, 60)
         finally:
+            if renewer:
+                renewer.cancel()
             recoverer.cancel()
             sweeper.cancel()
             if keeper:
@@ -339,6 +351,52 @@ class Tunnel:
             await self.send_status("failed", msg[:300])
         finally:
             self.updating = None
+
+    async def keep_runtime(self) -> None:
+        """Python моста (runtime.py): после подключения рассказать сайту о замене и прибрать за ней; пора менять —
+        собрать новое окружение, пока мост работает, дождаться конца ходов и перезапуститься на нём. Не вышло — снова
+        через RETRY (раньше — по «Повторить» с сайта)."""
+        from . import runtime, update
+        report = runtime.take_report()
+        if report and self.ws is not None:
+            await self.ws.send_json({"t": "runtime", "state": "done", **report, "to": runtime.info()["openssl"]})
+            runtime.drop_report()
+        if not update.managed():
+            await asyncio.to_thread(runtime.cleanup)
+        for pause in itertools.chain((3600, 6 * 3600), itertools.repeat(24 * 3600)):
+            self.renew_now.clear()
+            if not await asyncio.to_thread(runtime.needed):
+                return
+            try:
+                await self.renew_status("preparing")
+                await runtime.prepare()
+                await self.renew_status("waiting")
+                while update.busy(self.bridge) or self.updating:     # идёт обновление кода — оно перезапустит само
+                    await asyncio.sleep(update.IDLE_CHECK_SEC)
+                log.info("bridge python is ready — restarting")
+                self.restart = True
+                self.stop.set()
+                if self.ws is not None:
+                    await self.ws.close()
+                return
+            except Exception as e:  # noqa: BLE001 — прежнее окружение цело, мост работает дальше
+                log.exception("bridge python")
+                code = e.code if isinstance(e, runtime.RenewError) else "other"
+                detail = e.detail if isinstance(e, runtime.RenewError) else f"{type(e).__name__}: {e}"
+                await self.renew_status("failed", code, detail)
+            try:
+                await asyncio.wait_for(self.renew_now.wait(), pause)
+            except asyncio.TimeoutError:
+                pass
+
+    async def renew_status(self, state: str, error: str = "", detail: str = "") -> None:
+        from . import runtime
+        runtime.STATE.update(state=state, error=error)
+        if self.ws is not None:
+            try:
+                await self.ws.send_json({"t": "runtime", "state": state, "error": error, "detail": detail[:300]})
+            except (ConnectionResetError, RuntimeError, aiohttp.ClientError):
+                pass
 
     async def send_status(self, state: str, error: str = "") -> None:
         if self.ws is not None:

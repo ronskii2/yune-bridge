@@ -59,7 +59,7 @@ uvx yune install        # or: pip install yune && yune install
 npx yune-sh install     # or: npm i -g yune-sh && yune install
 ```
 
-The installer downloads the signed release archive from this repository, **verifies its SHA-256 content hash and SLH-DSA signature** before installing, creates a virtualenv in `~/.yune-bridge-app`, pairs the machine with a one-time code, and enables autostart (`launchd`, `systemd --user`, or Windows Task Scheduler). Python 3.11+ is required. Yune's one-liner (`curl -fsSL https://yune.jp/connect/install | sh`) runs the same script.
+The installer downloads the signed release archive from this repository, **verifies its SHA-256 content hash** before installing, sets the bridge up in `~/.yune-bridge-app` with its own Python, pairs the machine with a one-time code, and enables autostart (`launchd`, `systemd --user`, or Windows Task Scheduler). No Python is needed on the machine. Every later self-update also requires a valid SLH-DSA release signature. Yune's one-liner (`curl -fsSL https://yune.jp/connect/install | sh`) runs the same script.
 
 Manual run from a git checkout:
 
@@ -113,7 +113,8 @@ Only connect machines and projects you are comfortable an agent working in.
 ## Security & daily CVE audit
 
 - **Machine posture & CVE matching.** The bridge collects local package/Docker metadata and network exposure (open ports, SSH config, post-quantum TLS/SSH readiness) so Yune can match installed software daily against OSV, CISA KEV, Ubuntu USN, and `oss-security` advisories — alerting only when a newly published vulnerability affects software installed on your machine.
-- **Hybrid post-quantum transport.** Outbound connections to `yune.jp` negotiate hybrid post-quantum TLS (`X25519MLKEM768`) where supported by system OpenSSL.
+- **Hybrid post-quantum transport.** Outbound connections to `yune.jp` negotiate hybrid post-quantum TLS (`X25519MLKEM768`) on every machine: the bridge runs on its own Python with OpenSSL 3.5+ ([python-build-standalone](https://github.com/astral-sh/python-build-standalone)). If it finds itself on an older OpenSSL, it downloads that Python, checks the SHA-256 pinned in the signed release, builds and probes a new environment next to the old one, and switches when no session is running. If any step fails, the old environment stays in place (`claude_bridge/runtime.py`).
+- **Pinned dependencies.** Python packages are pinned by version and hash in `requirements.txt`, which the release signature covers.
 
 ## Versions and verification
 

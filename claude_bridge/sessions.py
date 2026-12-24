@@ -297,6 +297,18 @@ def yune_mcp_server(session_id: str) -> dict:
             "headers": {"Authorization": f"Bearer {YUNE_MCP['token']}", "X-Yune-Session": session_id}}
 
 
+def yune_mcp_file(session_id: str) -> str:
+    """Тот же сервер файлом (0600) для --mcp-config: SDK кладёт mcp_servers в командную строку, и ключ машины был виден
+    в списке процессов (24.12.2026). Claude Code читает файл при старте — после подключения его удаляют."""
+    path = os.path.join(PLUGINS_DIR, f"{session_id}.mcp.json")
+    os.makedirs(PLUGINS_DIR, exist_ok=True)
+    if os.path.exists(path):
+        os.remove(path)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        json.dump({"mcpServers": {"yune": yune_mcp_server(session_id)}}, f)
+    return path
+
+
 def yune_mcp_stdio_env(session_id: str) -> dict[str, str]:
     """Переменные окружения для stdio-прокси к HTTP MCP Yune (mcp_stdio.py --proxy) — для ACP-агентов без http MCP."""
     cfg = YUNE_MCP or {}
@@ -965,6 +977,8 @@ class Session:
 
         return [agent_run, agent_result]
 
+    mcp_file = ""           # --mcp-config с ключом машины — только на время старта процесса (_ensure)
+
     def _options(self) -> ClaudeAgentOptions:
         r = self.row
         # локальная модель (Ollama, LM Studio): тот же Claude Code с адресом API локального сервера, без облачного входа;
@@ -975,6 +989,8 @@ class Session:
             # без флага Claude Code отказывает set_permission_mode("bypassPermissions") для сессии, стартовавшей в
             # default/auto; сам по себе bypass он не включает, но позволяет поднять режим на ходу без рассинхрона
             extra["allow-dangerously-skip-permissions"] = None
+        if self.mcp_file:
+            extra["mcp-config"] = self.mcp_file
         return ClaudeAgentOptions(
             cli_path=CLI, cwd=r["cwd"], model=_model_arg(r["model"]), effort=None if local else r["effort"] or None,
             env=local_models.claude_env(r["model"]),
@@ -984,8 +1000,7 @@ class Session:
             # тулы местного расширения (extension.py) — рядом с «показать файл»
             # раскладку по соседним сессиям (open_sessions) владелец отключил 16.11.2026: по замеру почти не окупается
             mcp_servers={"lozhka": create_sdk_mcp_server("lozhka", tools=self._host_tools()
-                                                         + [self._file_tool()] + self._agent_tools()),
-                         **({"yune": yune_mcp_server(self.id)} if YUNE_MCP else {})},
+                                                         + [self._file_tool()] + self._agent_tools())},
             include_partial_messages=True, setting_sources=["user", "project", "local"],
             system_prompt={"type": "preset", "preset": "claude_code", "append": append_prompt(self.visual_boards)},
             # мышление — скрытым: на сайт его не шлём, сводку (по-английски) незачем и получать (15.11.2026)
@@ -1006,8 +1021,14 @@ class Session:
             await self.ensure_cwd()
             if YUNE_MCP:                    # каталог сайта на момент старта процесса; нет ответа — без плагина
                 self.plugin_dir = await asyncio.to_thread(yune_plugin.build, YUNE_MCP, self.id, PLUGINS_DIR)
-            client = ClaudeSDKClient(self._options())
-            await client.connect()
+                self.mcp_file = yune_mcp_file(self.id)
+            try:
+                client = ClaudeSDKClient(self._options())
+                await client.connect()
+            finally:
+                if self.mcp_file:
+                    os.remove(self.mcp_file)
+                    self.mcp_file = ""
             agents.remember_claude(((await client.get_server_info()) or {}).get("models") or [])
             self.client = client
             self.proc_cost = 0.0

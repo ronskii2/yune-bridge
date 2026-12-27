@@ -1,33 +1,3 @@
-"""Проверка безопасности машины — что стоит и что открыто, для «Подключений» Yune.
-
-Мост только собирает инвентарь, без модели и без прав root; сверку с базами уязвимостей (OSV, CISA KEV, endoflife.date)
-делает сайт. Наружу уходят имена пакетов и версии, адреса и порты сокетов, имена процессов — ни содержимого файлов,
-ни ключей, ни переменных окружения (кроме версий рантаймов из env образа: PG_MAJOR, PYTHON_VERSION, NODE_VERSION,
-NGINX_VERSION).
-
-  GET /security?fresh=1  →  {ok, at, os, updates, reboot, images, listeners, runtimes, hardening, pq, errors}
-
-- updates — ожидающие обновления: apt (источник: обновления безопасности Ubuntu/Debian или сторонний репозиторий —
-  их unattended-upgrades сам не ставит), dnf, softwareupdate (macOS), Homebrew (только «устарело», без CVE), Windows
-  Update (категория «безопасность» / «критические») и winget;
-- reboot — /var/run/reboot-required: с какого времени и что обновилось;
-- images — запущенные контейнеры Docker, по одному на образ: ОС образа и пакеты в экосистемах OSV (Debian:13,
-  Ubuntu:24.04:LTS, Alpine:v3.21, PyPI, npm). Читаем через `docker exec` (cat и find в контейнере): папка Docker
-  на хосте закрыта для не-root, а `docker save` пишет на диск весь образ;
-- listeners — сокеты на всех адресах (0.0.0.0, ::, *) или публичном: от Интернета их отделяет только файрвол;
-- hardening — базовая защита (владелец 21.11.2026): SSH (вход по паролю, root, порты — из sshd_config, как его читает
-  sshd: первое значение главное, Include на месте), защита от подбора (fail2ban, crowdsec), файрвол (ufw, firewalld,
-  nftables; macOS — встроенный; Windows — профили), автообновления безопасности (unattended-upgrades), FileVault,
-  есть ли у машины адрес mesh-VPN (общий диапазон CGNAT, RFC 6598) — тогда SSH можно держать только в ней. Только флаги — ни строк конфигов, ни правил файрвола. Не удалось прочитать — None, не «выключено».
-- pq — постквантовая защита (владелец 05.12.2026): чем машина договаривается о ключах — версии и списки алгоритмов,
-  без ключей и содержимого конфигов: OpenSSH-клиент (`ssh -Q kex`) и KexAlgorithms из sshd_config, системный OpenSSL
-  и OpenSSL Python самого моста (ML-KEM в TLS — с 3.5), mesh-VPN (гибридное рукопожатие — с 1.106), Xray (с 26.9.8
-  требует ML-KEM), клиенты на sing-box (Hiddify: REALITY без ML-KEM), конфиги WireGuard, которые читаются без root
-  (сколько пиров и у скольких PresharedKey), age и шифрование секретов на нём (PQ-ключи age — с 1.3; из файла ключей —
-  только сколько классических и PQ, по префиксу), macOS (ML-KEM в системном TLS — с 26) и версии браузеров.
-
-Кэш — CACHE_SEC: сайт спрашивает раз в сутки, ручная «Проверить» — с fresh=1.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -47,7 +17,6 @@ CMD_SEC = 120
 EXEC_SEC = 90
 MAX_PACKAGES = 4000
 RUNTIME_ENV = ("PG_MAJOR", "PG_VERSION", "PYTHON_VERSION", "NODE_VERSION", "NGINX_VERSION", "REDIS_VERSION", "MYSQL_VERSION")
-# Не наружу: loopback, частные сети, link-local, общий диапазон CGNAT (RFC 6598 — его же берут VPN-сети) и ULA IPv6.
 PRIVATE = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
                                              "fc00::/7", "fe80::/10", "169.254.0.0/16")] + [ipaddress.IPv4Network((0x64400000, 10))]
 
@@ -57,7 +26,7 @@ _lock = asyncio.Lock()
 
 async def get(fresh: bool = False) -> dict:
     global _cache
-    async with _lock:                       # сайт и «Проверить» одновременно — один сбор
+    async with _lock:
         if _cache and not fresh and time.time() - _cache[0] < CACHE_SEC:
             return _cache[1]
         errors: list[str] = []
@@ -67,7 +36,7 @@ async def get(fresh: bool = False) -> dict:
                           ("listeners", _listeners), ("runtimes", _runtimes), ("hardening", _hardening), ("pq", _pq)):
             try:
                 out[key] = await step()
-            except Exception as e:          # один шаг не должен прятать остальные
+            except Exception as e:
                 errors.append(f"{key}: {type(e).__name__}: {str(e)[:200]}")
         _cache = (time.time(), out)
         return out
@@ -109,11 +78,9 @@ def _os_info() -> dict:
     elif info["system"] == "Darwin":
         info.update(id="macos", version=platform.mac_ver()[0], name="macOS " + platform.mac_ver()[0])
     elif info["system"] == "Windows":
-        info.update(id="windows", version=platform.version(), name="Windows " + platform.release())   # version: 10.0.<сборка>
+        info.update(id="windows", version=platform.version(), name="Windows " + platform.release())
     return info
 
-
-# ── обновления ОС ────────────────────────────────────────────────────────────
 
 INST = re.compile(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+) (.+?) \[[^\]]+\]\)")
 
@@ -138,7 +105,7 @@ async def _updates() -> list[dict]:
         items = []
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 3 and parts[1].endswith("Sec."):     # FEDORA-2026-… Important/Sec. pkg-1.2-1.fc40.x86_64
+            if len(parts) >= 3 and parts[1].endswith("Sec."):
                 items.append({"name": parts[2], "from": "", "to": parts[2], "origin": parts[0], "security": True,
                               "third_party": False})
         return items
@@ -161,7 +128,6 @@ async def _updates() -> list[dict]:
     return []
 
 
-# PowerShell: обновления Windows Update, которые не стоят (поиск — до пары минут), и сокеты на прослушивании — JSON
 PS_WU = ("$s=(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher();"
          "$r=$s.Search(\"IsInstalled=0 and IsHidden=0 and Type='Software'\");"
          "@($r.Updates | ForEach-Object { [pscustomobject]@{t=$_.Title; c=(($_.Categories | ForEach-Object { $_.Name }) -join ',')} })"
@@ -190,8 +156,6 @@ async def _windows_updates() -> list[dict]:
         cats = str(u.get("c") or "")
         items.append({"name": str(u.get("t") or "")[:200], "from": "", "to": "", "origin": "Windows Update",
                       "security": "Security" in cats or "Critical" in cats, "third_party": False})
-    # winget: таблица «Имя  Id  Версия  Доступно  Источник»; длинный Id вылезает за столбец — разбираем с конца строки:
-    # источник, доступная версия, текущая, Id, остальное — имя
     code, out = await _run("winget", "upgrade", "--include-unknown", "--disable-interactivity",
                            "--accept-source-agreements", timeout=180)
     lines = out.splitlines()
@@ -217,9 +181,6 @@ async def _reboot() -> dict:
     return {"required": True, "since": os.path.getmtime(flag), "packages": pkgs}
 
 
-# ── Docker ───────────────────────────────────────────────────────────────────
-
-# Внутри контейнера: os-release, базы пакетов ОС, метаданные Python и npm. Без find (distroless) — только ОС.
 PROBE = r"""
 for f in /etc/os-release /usr/lib/os-release; do [ -r "$f" ] && { echo '@@os'; cat "$f"; break; }; done
 [ -r /var/lib/dpkg/status ] && { echo '@@dpkg'; cat /var/lib/dpkg/status; }
@@ -244,7 +205,7 @@ async def _images() -> list[dict]:
         entry = by_image.setdefault(image_id.strip() or ref, {"refs": set(), "containers": [], "cid": cid})
         entry["containers"].append(name)
         if not re.fullmatch(r"(sha256:)?[0-9a-f]{12,64}", ref):
-            entry["refs"].add(re.sub(r":[0-9a-f]{12,64}$", "", ref))    # хеш коммита в теге меняется каждую выкатку
+            entry["refs"].add(re.sub(r":[0-9a-f]{12,64}$", "", ref))
     images = []
     for image_id, entry in by_image.items():
         label = sorted(entry["refs"])[0] if entry["refs"] else entry["containers"][0]
@@ -257,7 +218,7 @@ async def _images() -> list[dict]:
             pass
         code, probe = await _run("docker", "exec", entry["cid"], "sh", "-c", PROBE, timeout=EXEC_SEC)
         if code == 127 and not probe:
-            item["error"] = "no_shell"      # distroless: без sh внутри смотреть нечем
+            item["error"] = "no_shell"
         _parse_probe(probe, item)
         images.append(item)
     return images
@@ -302,7 +263,6 @@ def _parse_probe(text: str, item: dict) -> None:
                 fields = dict(re.findall(r"^([A-Za-z-]+): ?(.*)$", block, re.M))
                 if "install ok installed" not in fields.get("Status", ""):
                     continue
-                # OSV для Debian/Ubuntu знает пакеты по имени исходника: «Source: openssl (3.0.13-1)»
                 src = fields.get("Source", fields.get("Package", ""))
                 m = re.match(r"(\S+)(?: \((\S+)\))?", src)
                 add(eco_os, m.group(1) if m else src, (m.group(2) if m and m.group(2) else fields.get("Version", "")))
@@ -324,8 +284,6 @@ def _parse_probe(text: str, item: dict) -> None:
                 if path and isinstance(meta, dict) and meta.get("version"):
                     add("npm", meta.get("name") or path.rsplit("node_modules/", 1)[-1], meta["version"])
 
-
-# ── сокеты ───────────────────────────────────────────────────────────────────
 
 def _public(host: str) -> bool:
     host = host.strip("[]").split("%")[0]
@@ -388,15 +346,11 @@ async def _runtimes() -> dict:
     return out
 
 
-# ── базовая защита ───────────────────────────────────────────────────────────
-
 SSHD_CONFIG = "/etc/ssh/sshd_config"
 PS_FIREWALL = "@(Get-NetFirewallProfile | ForEach-Object { [pscustomobject]@{n=$_.Name; e=[bool]$_.Enabled} }) | ConvertTo-Json -Compress"
 
 
 def _sshd(path: str = SSHD_CONFIG) -> dict | None:
-    """Как читает sshd: строки по порядку, Include — на месте, первое значение ключа главное (Port — все), с Match —
-    дальше условное, не читаем. Файл не открылся (права) — то, что ещё не задано, неизвестно (None)."""
     if not os.path.exists(path):
         return None
     seen: dict[str, str] = {}
@@ -445,14 +399,13 @@ def _sshd(path: str = SSHD_CONFIG) -> dict | None:
     return {"password": None if password is None else password == "yes",
             "root": flag("permitrootlogin", "prohibit-password"),
             "ports": sorted(set(ports)) or ([] if state["blind"] else [22]),
-            "kex": seen.get("kexalgorithms")}     # None — не задано (значения OpenSSH по умолчанию) или не прочитали
+            "kex": seen.get("kexalgorithms")}
 
 
-MESH = ipaddress.IPv4Network((0x64400000, 10))      # RFC 6598 (CGNAT): адреса машин в mesh-VPN
+MESH = ipaddress.IPv4Network((0x64400000, 10))
 
 
 async def _mesh_vpn() -> bool:
-    """Есть ли у машины адрес из MESH на каком-нибудь интерфейсе (ip / ifconfig / ipconfig)."""
     system = platform.system()
     cmd = (("ip", "-o", "-4", "addr", "show") if system == "Linux" and shutil.which("ip")
            else ("ipconfig",) if system == "Windows" else ("ifconfig",))
@@ -487,7 +440,7 @@ def _apt_auto_updates() -> bool | None:
             continue
         m = re.search(r'APT::Periodic::Unattended-Upgrade\s+"(\d+)"', text)
         if m:
-            on = m.group(1) != "0"          # файлы читаются по порядку, последний выигрывает
+            on = m.group(1) != "0"
     return bool(on)
 
 
@@ -527,12 +480,9 @@ async def _hardening() -> dict:
     return out
 
 
-# ── постквантовая защита ─────────────────────────────────────────────────────
-
 PQ_KEX = ("mlkem768x25519-sha256", "sntrup761x25519-sha512@openssh.com", "sntrup761x25519-sha512")
-# Названия программ, которые ищем: общеизвестные продукты, не чья-то инфраструктура (export.py пропускает их только здесь)
-MESH_CLI = "tailscale"          # stoplist: product
-SECRETS_CLI = "sops"            # stoplist: product
+MESH_CLI = "tailscale"
+SECRETS_CLI = "sops"
 XRAY_PATHS = ("xray", "/usr/local/bin/xray", "/usr/bin/xray", "/usr/local/x-ui/bin/xray-linux-amd64",
               "/usr/local/x-ui/bin/xray-linux-arm64", "/opt/homebrew/bin/xray")
 WG_GLOBS = ("/etc/wireguard/*.conf", "/usr/local/etc/wireguard/*.conf", "/opt/homebrew/etc/wireguard/*.conf",
@@ -570,7 +520,6 @@ def _mac_app(name: str) -> str | None:
 
 
 def _renew() -> dict:
-    """Мост меняет себе Python сам (runtime.py): в работе — исправлять человеку нечего; failed — сайт покажет почему."""
     try:
         from . import runtime
         return {"needed": runtime.needed(), **runtime.STATE}
@@ -579,7 +528,6 @@ def _renew() -> dict:
 
 
 def _bridge_remote() -> bool:
-    """Мост ходит к сайту через Интернет (TLS Python) — или он на том же сервере (сокет / loopback), и TLS не нужен."""
     try:
         with open(os.path.expanduser("~/.yune-bridge/config.json"), encoding="utf-8") as f:
             cfg = json.load(f)
@@ -595,7 +543,6 @@ def _bridge_remote() -> bool:
 
 
 def _wireguard() -> list[dict]:
-    """Конфиги WireGuard, которые читаются без root: сколько пиров и у скольких PresharedKey (без самих ключей)."""
     out = []
     for pat in WG_GLOBS:
         for path in sorted(glob.glob(os.path.expanduser(pat)))[:20]:
@@ -612,8 +559,6 @@ def _wireguard() -> list[dict]:
 
 
 def _age_keys() -> dict | None:
-    """Файл ключей age для шифрования секретов: только сколько классических (X25519) и постквантовых — по префиксу, ключи не читаем
-    дальше префикса и никуда не отдаём."""
     paths = [os.environ.get(SECRETS_CLI.upper() + "_AGE_KEY_FILE", "")] + [os.path.expanduser(p) for p in AGE_KEYS]
     for path in paths:
         if not path or not os.path.isfile(path):

@@ -1,29 +1,3 @@
-"""Сессия агента по ACP (acp.py): Antigravity, Gemini CLI, OpenCode, Cursor, GitHub Copilot, Qwen Code, Grok, Kiro, goose — один код.
-
-Процесс агента живёт, пока сессия жива (гаснет по sweep после IDLE_CLOSE_SEC тишины, как Claude Code); следующее
-сообщение поднимает его снова и продолжает session/load по id (столбец claude_id), если агент умеет loadSession, —
-иначе новая сессия агента (история — только в ленте Yune). Пока идёт session/load, агент заново присылает историю
-уведомлениями — их не показываем.
-
-Лента — те же события, что у Claude Code и Codex:
-  agent_message_chunk → delta вживую, text целиком — перед инструментом и в конце хода; agent_thought_chunk — не идёт
-  tool_call / tool_call_update → tool / tool_result (имена по kind: read → Read, edit → Edit, execute → Bash, …)
-  plan → TodoWrite;  usage_update {used, size} → context;  ответ session/prompt (stopReason) → result
-
-Доступ решает мост, а не агент: агент работает в своём обычном режиме и просит session/request_permission перед
-правками и командами — ответ по режиму сессии: full — разрешить; auto — правки сами, команды (execute, delete) — карточкой
-владельцу; ask — карточка на каждое изменяющее действие (как у Claude Code); read — отказ. Чтение и поиск — всегда сами.
-Вопросы и формы агента — elicitation/create (ACP, форма: requestedSchema — свойства-вопросы, варианты enum / oneOf,
-мультивыбор — массив enum / anyOf): мост объявляет clientCapabilities.elicitation.form (acp.initialize_params), агент
-ждёт ответа, как Claude Code на AskUserQuestion, — та же карточка (событие question), ответ — action accept + content.
-Без объявления Antigravity (ask_question) писал вопросы текстом и кончал ход (06.12.2026). Агент, который вызвал свой
-инструмент-вопрос (ask_question / ask_user) и не прислал elicitation, — запасной путь: в конце хода карточка из
-аргументов вызова, текстовый пересказ вопросов в ленту не идёт, ответ уходит агенту следующим сообщением; новое
-сообщение владельца мимо карточки её закрывает.
-Сообщение посреди хода — как у Codex: «Отправить сейчас» прерывает ход (session/cancel) и начинает новый.
-MCP Yune — в session/new | session/load (mcpServers): напрямую по http, если агент умеет (mcpCapabilities.http),
-иначе через stdio-прокси mcp_stdio.py --proxy (так Yune MCP работает в Antigravity и других stdio-only ACP-агентах).
-"""
 from __future__ import annotations
 
 import asyncio
@@ -36,12 +10,11 @@ from . import acp, agents, codex_session, sessions
 from .sessions import (ACCESS_NOTE, DELTA_EVERY_SEC, DELTA_FULL_SEC, DENY_SAID, Session, BridgeError, _trim,
                        TRIM_RESULT, resets_from_text)
 
-# kind инструмента ACP → имя в ленте (сайт рисует значками Claude Code); think — мысли, в ленту не идут
 KIND_NAMES = {"read": "Read", "edit": "Edit", "delete": "Delete", "move": "Edit", "search": "Grep", "execute": "Bash",
               "fetch": "WebFetch", "switch_mode": "ExitPlanMode"}
 READ_KINDS = ("read", "search", "fetch", "think", "switch_mode")
-RISKY_KINDS = ("execute", "delete", "other")        # «Авто»: правки сами, это — карточкой владельцу
-ASK_TITLE_RE = re.compile(r"ask[_ ]?(?:user[_ ]?)?questions?|ask[_ ]user", re.I)   # ask_question (Antigravity), ask_user
+RISKY_KINDS = ("execute", "delete", "other")
+ASK_TITLE_RE = re.compile(r"ask[_ ]?(?:user[_ ]?)?questions?|ask[_ ]user", re.I)
 ASK_PROMPT = "My answers to your questions:\n{pairs}\n\nContinue with these answers."
 YES_NO = ("Yes", "No")
 LIMIT_WORDS = ("quota", "resource_exhausted", "rate limit", "usage limit", "exhausted your", "too many requests")
@@ -55,7 +28,6 @@ CANCEL_WAIT = 15
 
 
 def _error_text(e: Exception) -> str:
-    """Полный текст ошибки ACP: JSON-RPC часто кладёт подробности (квота, Resets in …) в error.data."""
     msg = str(getattr(e, "message", None) or str(e) or type(e).__name__).strip()
     data = getattr(e, "data", None)
     detail = ""
@@ -74,35 +46,35 @@ def _error_text(e: Exception) -> str:
 
 
 class AcpSession(Session):
-    steer = False                       # ACP не берёт сообщение посреди хода: «Отправить сейчас» — прервать и заново
+    steer = False
     access_notes = ACCESS_NOTE
 
     def __init__(self, bridge, row: dict):
         super().__init__(bridge, row)
         self.agent = row.get("agent") or "gemini"
         self.proc: acp.AcpProc | None = None
-        self.sid: str | None = None              # id сессии агента в этом процессе
+        self.sid: str | None = None
         self.caps: dict = {}
         self.loading = False
         self.mcp_on = False
-        self.model_option: str | None = None     # id настройки модели (configOptions), если агент даёт модели так
-        self.effort_option: str | None = None    # id настройки мышления (configOptions thought_level), если есть
+        self.model_option: str | None = None
+        self.effort_option: str | None = None
         self.queue: list[str] = []
         self.buf = ""
         self.seen: set[str] = set()
         self.turn_started = 0.0
         self.last_error: str | None = None
         self.limit_seen_turn = False
-        self.said: list[str] = []                # что владелец написал, запретив действие, — агенту следующим ходом
-        self.open_asks: dict[str, list] = {}     # вопросы агента (ask_question) без ответа: rid → вопросы карточки
-        self.ask_echo = ""                       # первый вопрос хода: текст агента с ним — пересказ карточки
-        self.asked: set[str] = set()             # id вызовов-вопросов: их обновления в ленту не идут
-        self.ask_calls: dict[str, list] = {}     # вызовы-вопросы хода, на которые не пришло elicitation
-        self.late: asyncio.Task | None = None    # текст агента после конца хода (фоновая задача разбудила) — в ленту
+        self.said: list[str] = []
+        self.open_asks: dict[str, list] = {}
+        self.ask_echo = ""
+        self.asked: set[str] = set()
+        self.ask_calls: dict[str, list] = {}
+        self.late: asyncio.Task | None = None
         self.closing = False
 
     @property
-    def client(self):                    # «живой процесс» для карточки и sweep
+    def client(self):
         return self.proc if self.proc and self.proc.alive else None
 
     @client.setter
@@ -146,7 +118,6 @@ class AcpSession(Session):
         return await super().answer_question(rid, answers, fids, answer)
 
     async def _answer(self, text: str, images: list[str] | None = None) -> None:
-        """Ответ с карточки — агенту новым ходом, вместе с отложенными сообщениями (их — в ленту, как обычно)."""
         items = [q for q in self.outbox if not q.get("hold")]
         if items:
             await self._flush(items, lead=text)
@@ -158,8 +129,6 @@ class AcpSession(Session):
 
     @staticmethod
     def _ask_questions(u: dict) -> list | None:
-        """Вызов инструмента-вопроса агента → вопросы в виде AskUserQuestion (question, options [{label, description}],
-        multiSelect); не вопрос — None."""
         raw = u.get("rawInput") if isinstance(u.get("rawInput"), dict) else {}
         qs = raw.get("questions")
         if not (isinstance(qs, list) and qs and ASK_TITLE_RE.search(str(u.get("title") or ""))):
@@ -183,7 +152,6 @@ class AcpSession(Session):
             out.append(item)
         return out or None
 
-    # ── процесс и сессия агента ──────────────────────────────────────────────────────────────────────────────
 
     def _mcp_servers(self) -> list[dict]:
         servers: list[dict] = []
@@ -206,7 +174,7 @@ class AcpSession(Session):
             return
         await self._shutdown()
         await self.ensure_cwd()
-        from . import sessions as _s, yune_plugin                 # скиллы Yune в папке агента — свежие к старту
+        from . import sessions as _s, yune_plugin
         await asyncio.to_thread(yune_plugin.sync_global, _s.YUNE_MCP)
         self.proc = acp.AcpProc(agents.acp_argv(self.agent), self.row["cwd"], agents.acp_env(self.agent), self._notify,
                                 self._request)
@@ -235,7 +203,6 @@ class AcpSession(Session):
                     method = agents.acp_auth_method(self.agent, init.get("authMethods") or [])
                     if not (acp.is_auth_error(e) and method):
                         raise
-                    # вход есть (файл входа или ключ), но агент ждёт, что мы назовём способ, — authenticate и снова
                     await self.proc.call("authenticate", {"methodId": method}, 60)
                     result = await self.proc.call("session/new", {"cwd": self.row["cwd"], "mcpServers": mcp}, 120)
             except acp.AcpError as e:
@@ -292,7 +259,6 @@ class AcpSession(Session):
             await self.proc.close()
         self.proc, self.sid = None, None
 
-    # ── ход ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     async def _submit(self, text: str, images: list[str]) -> None:
         self.closing = False
@@ -316,7 +282,6 @@ class AcpSession(Session):
                     if self.closing:
                         return
                     if self.said and not self.stopped:
-                        # ACP не передаёт агенту слова к отказу — они уходят следующим сообщением
                         self.queue.append("\n".join(DENY_SAID.format(s) for s in self.said))
                     self.said = []
                 except Exception as e:  # noqa: BLE001
@@ -334,10 +299,10 @@ class AcpSession(Session):
         await self._after_turn()
 
     async def _turn(self, text: str) -> None:
-        self._flush_text()                     # что агент дописал после прошлого хода — не теряем
+        self._flush_text()
         self.buf, self.seen, self.last_error, self.limit_seen_turn = "", set(), None, False
         self.ask_echo, self.ask_calls = "", {}
-        if self.open_asks:                     # владелец написал мимо карточки — вопрос закрыт
+        if self.open_asks:
             self.open_asks.clear()
             self._live({"kind": "session", "session": self.public()})
         self._delta_reset()
@@ -346,7 +311,7 @@ class AcpSession(Session):
         res = await self.proc.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]})
         if self.closing:
             return
-        for tid, qs in self.ask_calls.items():            # вопрос инструментом без elicitation — карточка, ответ — ходом
+        for tid, qs in self.ask_calls.items():
             self.open_asks[tid] = qs
             self.ask_echo = self.ask_echo or qs[0]["question"]
             self._event({"kind": "question", "rid": tid, "questions": _trim(qs)})
@@ -369,7 +334,6 @@ class AcpSession(Session):
                      "turns": len(self.seen), "error": failed})
 
     def _error(self, text: str, start: bool = False) -> None:
-        """Ошибка агента: квота — событием limit, как у Claude и Codex; не вошёл — error code auth; остальное — error."""
         low = text.lower()
         if any(w in low for w in LIMIT_WORDS):
             if not self.limit_seen_turn:
@@ -385,15 +349,14 @@ class AcpSession(Session):
             code = "auth" if start and acp.is_auth_error(Exception(text)) else "start" if start else "acp"
             self._event({"kind": "error", "code": code, "text": text[:600]})
 
-    def _flush_text(self) -> None:   # не _flush: то имя у Session — отправка сообщения агенту
+    def _flush_text(self) -> None:
         if self.ask_echo and self.buf.strip().lstrip("#*-> ").startswith(self.ask_echo[:80]):
-            self._live({"kind": "delta", "text": ""})       # пересказ вопросов карточки — не в ленту
+            self._live({"kind": "delta", "text": ""})
         elif self.buf.strip():
             self._event({"kind": "text", "text": self.buf.strip()})
         self.buf = ""
         self._delta_reset()
 
-    # ── агент → мы ───────────────────────────────────────────────────────────────────────────────────────────
 
     def _notify(self, method: str, params: dict) -> None:
         if method != "session/update" or self.loading:
@@ -424,14 +387,12 @@ class AcpSession(Session):
             used, size = int(u.get("used") or 0), int(u.get("size") or 0)
             if used and size:
                 percent = round(min(100.0, used * 100 / size), 1)
-                self.bridge.update(self.id, context=percent, ctx_tokens=used)   # токены — для окошка сессии после перезагрузки
+                self.bridge.update(self.id, context=percent, ctx_tokens=used)
                 self._live({"kind": "context", "percent": percent, "total": used, "max": size})
 
     def _delta(self, chunk: str) -> None:
         self.buf += chunk
         if not self.lock.locked():
-            # хода нет, а агент пишет (Antigravity: фоновая задача или подагент кончились и разбудили его) — текст в
-            # ленту, когда он замолчит; раньше он ждал в буфере и стирался следующим ходом
             if self.late:
                 self.late.cancel()
             self.late = asyncio.create_task(self._late_flush())
@@ -472,7 +433,7 @@ class AcpSession(Session):
             return
         if tid not in self.asked:
             qs = self._ask_questions(u)
-            if qs:                                   # карточку нарисует elicitation, а нет его — конец хода
+            if qs:
                 self.seen.add(tid)
                 self.asked.add(tid)
                 self.ask_calls[tid] = qs
@@ -506,7 +467,6 @@ class AcpSession(Session):
         raise acp.AcpError(-32601, f"method not supported: {method}")
 
     async def _permission(self, params: dict) -> dict:
-        """Разрешение агенту — по режиму доступа сессии (шапка модуля): optionId из его вариантов allow_* / reject_*."""
         options = [o for o in params.get("options") or [] if isinstance(o, dict)]
 
         def pick(*kinds: str) -> dict:
@@ -546,12 +506,11 @@ class AcpSession(Session):
         return pick("reject_once", "reject_always")
 
     async def _elicit(self, params: dict) -> dict:
-        """Вопрос или форма агента (elicitation/create, режим form) → карточка вопросов; ответ — content по схеме."""
         if params.get("mode") != "form" or not isinstance(params.get("requestedSchema"), dict):
             raise acp.AcpError(-32602, "only form elicitation is supported")
         props = params["requestedSchema"].get("properties") or {}
         message = str(params.get("message") or "").strip()
-        raw_fields = []                                   # (ключ, вопрос карточки, {подпись: значение}, тип, multi, title, desc)
+        raw_fields = []
         for key, p in props.items():
             if not isinstance(p, dict):
                 continue
@@ -571,10 +530,7 @@ class AcpSession(Session):
             question = "\n".join(x for x in (title, desc if desc != title else "") if x) or (
                 message if len(props) == 1 else key)
             raw_fields.append((key, question, choices, p.get("type"), multi, title, desc))
-        # Antigravity (ask_question) шлёт к каждому вопросу с вариантами второе строковое поле
-        # «Other / Optional free-form answer to: <вопрос>» — склеиваем его с родительской карточкой,
-        # а не плодим пустые карточки (иначе 4 вопроса превращаются в 8, 09.12.2026)
-        fields = []                                       # (ключ, вопрос карточки, choices, тип, multi, other_key)
+        fields = []
         for key, question, choices, kind, multi, title, desc in raw_fields:
             if (fields and not choices and kind == "string"
                     and (title.lower() == "other" or key.lower().endswith("_other") or key.lower() == "other")
@@ -594,7 +550,7 @@ class AcpSession(Session):
         tid = str(params.get("toolCallId") or "")
         known = self.ask_calls.pop(tid, None) if tid else None
         if known is None and self.ask_calls and len(self.ask_calls) == 1:
-            self.ask_calls.clear()                       # elicitation без toolCallId — к единственному вызову-вопросу
+            self.ask_calls.clear()
         rid = (tid if tid and tid not in self.pending else "") or uuid.uuid4().hex[:12]
         self._flush_text()
         self._event({"kind": "question", "rid": rid, "questions": _trim(qs)})
@@ -634,8 +590,6 @@ class AcpSession(Session):
             else:
                 content[key] = said
         if files:
-            # Вкладываем пути к приложенным файлам прямо в elicitation content (в free-form other_key или
-            # строковое поле последнего вопроса), чтобы ACP-агент сразу увидел скриншоты в том же tool_result
             note = self._files_note(files)
             target = next((f for f in reversed(fields) if f[5]), None)
             if target:
@@ -661,7 +615,6 @@ class AcpSession(Session):
                     content["attached_files"] = note
         return {"action": "accept", "content": content}
 
-    # ── управление ───────────────────────────────────────────────────────────────────────────────────────────
 
     async def stop(self) -> None:
         self.stopped = True
@@ -678,7 +631,7 @@ class AcpSession(Session):
             if not self.lock.locked():
                 return
             await asyncio.sleep(0.1)
-        await self._shutdown()                       # агент не остановился — гасим процесс, история — в load
+        await self._shutdown()
 
     async def close(self) -> None:
         self.closing = True
@@ -690,10 +643,9 @@ class AcpSession(Session):
         self._set_status("idle")
 
     async def _apply_access(self) -> None:
-        """Режим доступа решает мост на каждой просьбе агента — менять в процессе нечего."""
+        pass
 
     async def configure(self, model: str | None, effort: str | None) -> None:
-        """Модель и уровень размышлений — сразу в живую сессию агента (или со следующего запуска)."""
         changes = {}
         if model and model != self.row["model"]:
             if not agents.valid_model(self.agent, model):

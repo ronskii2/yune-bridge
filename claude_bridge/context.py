@@ -1,12 +1,3 @@
-"""Стартовый контекст Claude Code в папке проекта — из чего он складывается, в токенах (сайт: «Агенты» → «Что видит
-Claude Code при старте»).
-
-Части, которые читаются из файлов: правила CLAUDE.md (глобальные ~/.claude, по пути к папке, с @-импортами), индекс
-памяти MEMORY.md, строки скиллов («имя: описание»), MCP-серверы, добавка моста к системному промпту. Токены — оценка
-по символам (ключа API у моста нет): кириллица ~2,6 знака на токен, латиница ~3,8, японский и китайский ~1.
-База Claude Code (системный промпт и встроенные тулы) из файлов не видна — её даёт факт из журналов
-~/.claude/projects/<папка>/*.jsonl: весь вход первого хода прошлых сессий минус части выше и первое сообщение.
-"""
 from __future__ import annotations
 
 import glob
@@ -25,7 +16,7 @@ TOP_SECTIONS = 8
 def tokens(text: str) -> int:
     if not text or not text.strip():
         return 0
-    cyr = len(re.findall(r"[\u0400-\u04ff]", text))           # кириллица
+    cyr = len(re.findall(r"[\u0400-\u04ff]", text))
     cjk = len(re.findall(r"[぀-ヿ㐀-鿿＀-￯]", text))
     return max(1, round(cyr / 2.6 + cjk + (len(text) - cyr - cjk) / 3.8))
 
@@ -34,7 +25,6 @@ def short(path: str) -> str:
     return path.replace(HOME, "~", 1) if path.startswith(HOME) else path
 
 
-# ── правила: CLAUDE.md по пути к папке и @-импорты (как Claude Code, до 5 уровней) ──────────────────────────────────
 def _with_imports(path: str, seen: set, depth: int = 0) -> list[tuple[str, str]]:
     real = os.path.realpath(path)
     if real in seen or not os.path.isfile(real) or depth > 5:
@@ -86,7 +76,6 @@ def memory_index(cwd: str) -> tuple[str, str] | None:
     return None
 
 
-# ── скиллы и MCP ────────────────────────────────────────────────────────────────────────────────────────────────────
 def _skill_line(path: str) -> str:
     text = open(path, encoding="utf-8", errors="replace").read()
     m = re.match(r"(?s)^---\n(.*?)\n---", text)
@@ -104,7 +93,6 @@ def _settings() -> dict:
 
 
 def skills(cwd: str) -> list[dict]:
-    """[{group, n, tokens}] — в контекст идёт только строка «имя: описание» каждого скилла."""
     groups = {"user": os.path.join(CLAUDE, "skills", "*", "SKILL.md"),
               "synced": os.path.join(CLAUDE, "skills", "synced", "*", "*", "SKILL.md"),
               "project": os.path.join(cwd, ".claude", "skills", "*", "SKILL.md")}
@@ -142,7 +130,6 @@ def mcp_servers(cwd: str) -> dict:
     return {"servers": sorted(set(names)), "connectors_off": bool(_settings().get("disableClaudeAiConnectors"))}
 
 
-# ── факт из журналов: первый ход прошлых сессий ──────────────────────────────────────────────────────────────────────
 def first_turns(cwd: str, n: int = SESSIONS) -> list[dict]:
     files = sorted(glob.glob(os.path.join(CLAUDE, "projects", slug(cwd), "*.jsonl")), key=os.path.getmtime, reverse=True)
     out = []
@@ -172,7 +159,6 @@ def first_turns(cwd: str, n: int = SESSIONS) -> list[dict]:
 
 
 def get(cwd: str, bridge_prompt: str = "") -> dict:
-    """Разбор стартового контекста для папки cwd. bridge_prompt — добавка моста к системному промпту (sessions.py)."""
     cwd = os.path.abspath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd):
         return {"error": "no_dir"}

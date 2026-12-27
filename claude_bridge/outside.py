@@ -1,13 +1,3 @@
-"""Сессии Claude Code, начатые не через мост: в терминале, в VS Code, в приложении Claude.
-
-Claude Code пишет каждую сессию в ~/.claude/projects/<папка>/<id>.jsonl. В строках есть cwd (папка), sessionId и
-entrypoint: «cli», «claude-vscode», «claude-desktop» — сессия человека; «sdk-py», «sdk-ts», «sdk-cli» — программа (мост,
-скрипты, `claude -p`), такие не показываем. Свои сессии моста (claude_id в базе) — тоже.
-
-listing() — список для сайта: папка, название (ai-title, которое пишет сам Claude Code), начало первого сообщения,
-время. events() — журнал в события ленты моста (user, text, tool, tool_result, result на конце хода): перенесённая
-сессия открывается с историей, а продолжается тем же resume — с полным контекстом Claude.
-"""
 from __future__ import annotations
 
 import glob
@@ -17,12 +7,11 @@ import re
 from datetime import datetime
 
 PROJECTS = os.path.join(os.path.expanduser("~"), ".claude", "projects")
-LIST_MAX = 60           # сессий в списке
-SCAN_MAX = 300          # журналов просматриваем (самые свежие)
-FIRST_MAX = 150         # знаков первого сообщения — для названия и подписи
+LIST_MAX = 60
+SCAN_MAX = 300
+FIRST_MAX = 150
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _REMINDER = re.compile(r"(?s)<system-reminder>.*?</system-reminder>")
-# служебные вставки Claude Code в «сообщения человека»: команды (/clear, /model), их вывод, предупреждения
 _SERVICE = ("<command-", "<local-command", "Caveat:", "[Request interrupted", "<bash-", "<user-memory-input")
 _cache: dict[str, tuple[float, int, dict | None]] = {}
 
@@ -48,7 +37,6 @@ def path_of(claude_id: str) -> str | None:
 
 
 def user_text(message) -> str:
-    """Текст человека из сообщения журнала: без напоминаний системы и служебных вставок; пусто — не сообщение человека."""
     content = (message or {}).get("content")
     if isinstance(content, list):
         content = "\n".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
@@ -68,11 +56,9 @@ def _ts(value) -> float | None:
 
 
 def _scan(path: str) -> dict | None:
-    """Сводка журнала: id, папка, точка входа, название, первое сообщение, число сообщений человека."""
     sid, cwd, entry, title, first, n = os.path.basename(path)[:-6], "", "", "", "", 0
     with open(path, "rb") as f:
         for raw in f:
-            # строки ответов и вызовов инструментов — самые длинные, разбираем только нужные
             if b'"type":"ai-title"' in raw[:200]:
                 try:
                     title = str(json.loads(raw).get("aiTitle") or "").strip() or title
@@ -116,7 +102,6 @@ def info(path: str) -> dict | None:
 
 
 def listing(known: set[str]) -> list[dict]:
-    """Сессии людей, которых нет в мосте, — самые свежие первыми."""
     out = []
     for path in _files():
         if os.path.basename(path)[:-6] in known:
@@ -132,8 +117,6 @@ def listing(known: set[str]) -> list[dict]:
 
 
 def events(path: str) -> list[tuple[float | None, dict]]:
-    """Журнал → события ленты моста по порядку. Ход закрывается событием result перед следующим сообщением человека
-    (лента сворачивает законченные ходы по нему). Ветки субагентов (isSidechain) и мысли не переносим."""
     out: list[tuple[float | None, dict]] = []
     open_turn, last_ts = False, None
 

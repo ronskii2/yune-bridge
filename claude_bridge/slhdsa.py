@@ -1,22 +1,14 @@
-"""SLH-DSA (FIPS 205), parameter set SLH-DSA-SHAKE-256s, pure Python, standard library only.
-
-Used to sign bridge releases: the signature rests only on the hash function (SHAKE256), so it survives any break of
-elliptic curves or lattices. Verification runs in the bridge (fast: ~10^4 hash calls); signing (keygen/sign) runs
-on the owner's device, offline from the server (sign_release.py). Checked against NIST ACVP vectors
-(scripts/bridge/test_slhdsa.py).
-"""
 from __future__ import annotations
 
 import hashlib
 import os
 
-# SLH-DSA-SHAKE-256s (FIPS 205, table 2)
 N, H, D, HP, A, K, LGW, M = 32, 64, 8, 8, 14, 22, 4, 47
 W = 1 << LGW
-LEN1 = (8 * N + LGW - 1) // LGW          # 64
-LEN2 = 3                                  # floor(log2(LEN1*(W-1))/LGW) + 1 for n=32, w=16
-LEN = LEN1 + LEN2                         # 67
-SIG_LEN = N + K * (1 + A) * N + (H + D * LEN) * N   # 29792
+LEN1 = (8 * N + LGW - 1) // LGW
+LEN2 = 3
+LEN = LEN1 + LEN2
+SIG_LEN = N + K * (1 + A) * N + (H + D * LEN) * N
 PK_LEN = 2 * N
 SK_LEN = 4 * N
 
@@ -45,7 +37,7 @@ class _Adrs:
     def set_tree(self, x: int) -> None:
         self.b[4:16] = x.to_bytes(12, "big")
 
-    def set_type(self, t: int) -> None:          # also zeroes the last 12 bytes (FIPS 205: setTypeAndClear)
+    def set_type(self, t: int) -> None:
         self.b[16:20] = t.to_bytes(4, "big")
         self.b[20:32] = bytes(12)
 
@@ -55,12 +47,12 @@ class _Adrs:
     def keypair(self) -> int:
         return int.from_bytes(self.b[20:24], "big")
 
-    def set_chain(self, x: int) -> None:          # = setTreeHeight
+    def set_chain(self, x: int) -> None:
         self.b[24:28] = x.to_bytes(4, "big")
 
     set_tree_height = set_chain
 
-    def set_hash(self, x: int) -> None:           # = setTreeIndex
+    def set_hash(self, x: int) -> None:
         self.b[28:32] = x.to_bytes(4, "big")
 
     set_tree_index = set_hash
@@ -285,7 +277,6 @@ def _split_digest(digest: bytes) -> tuple[bytes, int, int]:
 
 
 def keygen(seed: bytes | None = None) -> tuple[bytes, bytes]:
-    """(secret key 128 B, public key 64 B). seed = SK.seed‖SK.prf‖PK.seed (96 B) for tests; default — os.urandom."""
     seed = seed or os.urandom(3 * N)
     sk_seed, sk_prf, pk_seed = seed[:N], seed[N:2 * N], seed[2 * N:3 * N]
     adrs = _Adrs()
@@ -331,7 +322,6 @@ def _pure(m: bytes, ctx: bytes) -> bytes:
 
 
 def sign(m: bytes, sk: bytes, ctx: bytes = b"", addrnd: bytes | None = None, deterministic: bool = False) -> bytes:
-    """Pure SLH-DSA signature (FIPS 205 Alg. 22); hedged with fresh randomness unless deterministic."""
     if len(sk) != SK_LEN:
         raise ValueError("bad secret key length")
     if addrnd is None and not deterministic:
@@ -340,7 +330,6 @@ def sign(m: bytes, sk: bytes, ctx: bytes = b"", addrnd: bytes | None = None, det
 
 
 def verify(m: bytes, sig: bytes, pk: bytes, ctx: bytes = b"") -> bool:
-    """Pure SLH-DSA verification (FIPS 205 Alg. 24)."""
     if len(ctx) > 255:
         return False
     return _verify_internal(_pure(m, ctx), sig, pk)

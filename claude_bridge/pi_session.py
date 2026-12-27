@@ -1,18 +1,3 @@
-"""Сессия Pi (pi.dev, npm @earendil-works/pi-coding-agent): `pi --mode rpc` — JSONL через stdin/stdout, не ACP.
-
-Процесс живёт, пока сессия жива (гаснет по sweep, как Claude Code). Сессия Pi открывается по нашему id: `--session-id
-<id сессии моста>` — Pi сам находит её файл в папке проекта или заводит новый, поэтому продолжение после рестарта —
-тот же запуск. Команды: prompt (сообщение посреди хода — с streamingBehavior steer: Pi берёт его на следующем шаге, как
-Claude Code), abort, set_model {provider, modelId}, get_available_models. Ход кончился — событие agent_settled.
-
-Разрешения: Pi оставляет их расширениям. Мост подключает своё (PI_EXTENSION, `--extension`): перед любым инструментом,
-кроме чтения, оно спрашивает клиента ctx.ui.confirm — мост отвечает extension_ui_response по режиму доступа сессии
-(full — да, auto — правки да, остальное — карточкой, ask — карточкой, read — нет), поэтому режим меняется без
-перезапуска Pi. Подсмотрено у T3 Code (provider-pi), 20.11.2026.
-
-События → лента: message_update text_delta → delta, message_end (assistant) → text; tool_execution_start / _end → tool /
-tool_result; ошибка провайдера (stopReason error) → error или limit; agent_settled → result.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +16,6 @@ EDIT_TOOLS = ("edit", "write")
 LIMIT_WORDS = ("quota", "rate limit", "usage limit", "too many requests", "resource_exhausted", "429")
 STOP_GRACE = 5
 CONFIRM_PREFIX = "yune:"
-# Расширение Pi: перед любым инструментом, кроме чтения, — вопрос клиенту (мосту); отказ — инструмент не запускается
 PI_EXTENSION = """\
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 // Yune bridge: every non-read tool asks the client first (ctx.ui.confirm); the bridge answers by the session access mode
@@ -88,7 +72,6 @@ class PiSession(Session):
     def client(self, value):
         pass
 
-    # ── процесс и команды ────────────────────────────────────────────────────────────────────────────────────
 
     async def _ensure(self) -> None:
         if self.client:
@@ -128,7 +111,7 @@ class PiSession(Session):
 
     async def _read(self, proc) -> None:
         try:
-            async for raw in proc.stdout:            # StreamReader режет только по \n — U+2028 внутри JSON не рвёт
+            async for raw in proc.stdout:
                 line = raw.decode(errors="replace").strip()
                 if not line.startswith("{"):
                     continue
@@ -146,7 +129,7 @@ class PiSession(Session):
                 if not fut.done():
                     fut.set_exception(BridgeError("pi exited" + (f": {tail}" if tail else "")))
             self.waiters.clear()
-            if self.turn and not self.closing:       # процесс умер посреди хода
+            if self.turn and not self.closing:
                 self._error("pi exited" + (f": {tail}" if tail else ""))
                 self._settle(error=True)
 
@@ -156,7 +139,6 @@ class PiSession(Session):
             if line:
                 self.stderr_tail = (self.stderr_tail + [line])[-20:]
 
-    # ── ход ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     async def _submit(self, text: str, images: list[str]) -> None:
         self.closing = False
@@ -169,7 +151,7 @@ class PiSession(Session):
         try:
             await self._ensure()
             self._live({"kind": "session", "session": self.public()})
-            if self.turn:                            # посреди хода — Pi возьмёт на следующем шаге
+            if self.turn:
                 await self._cmd("prompt", message=text, streamingBehavior="steer", timeout=60)
                 return
             self.turn, self.turn_started = True, time.monotonic()
@@ -214,7 +196,7 @@ class PiSession(Session):
                 agents.note_login("pi", False)
             self._event({"kind": "error", "code": code, "text": text[:600]})
 
-    def _flush_text(self) -> None:   # не _flush: то имя у Session — отправка сообщения агенту
+    def _flush_text(self) -> None:
         if self.buf.strip():
             self._event({"kind": "text", "text": self.buf.strip()})
         self.buf, self.live, self.live_at = "", "", 0
@@ -279,7 +261,6 @@ class PiSession(Session):
             self._settle()
 
     async def _ui(self, msg: dict) -> None:
-        """Просьбы расширений Pi: confirm нашего расширения — разрешение по режиму доступа; остальные диалоги — отмена."""
         rid, method = str(msg.get("id") or ""), msg.get("method")
         if method != "confirm":
             if method in ("select", "input", "editor"):
@@ -314,11 +295,10 @@ class PiSession(Session):
             return True
         if decision == "allow":
             return True
-        if said and self.client:                     # слова владельца — агенту на следующем шаге
+        if said and self.client:
             self._write({"type": "prompt", "message": DENY_SAID.format(said), "streamingBehavior": "steer"})
         return False
 
-    # ── управление ───────────────────────────────────────────────────────────────────────────────────────────
 
     async def stop(self) -> None:
         self.stopped = True
@@ -355,7 +335,7 @@ class PiSession(Session):
         self._set_status("idle")
 
     async def _apply_access(self) -> None:
-        """Режим доступа решает мост на каждом вопросе расширения — менять в процессе нечего."""
+        pass
 
     async def configure(self, model: str | None, effort: str | None) -> None:
         if not model or model == self.row["model"]:

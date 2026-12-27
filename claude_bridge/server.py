@@ -1,52 +1,3 @@
-"""HTTP моста: сайт → сессии Claude Code, Codex, Antigravity и других агентов на этой машине.
-
-Два способа: на ПК (remote.py) — make_app на 127.0.0.1 со случайным портом и токеном, сайт ходит через исходящий
-WebSocket моста; на машине, где работает сам сайт, — `python -m claude_bridge.server`, unix-сокет DATA/run/bridge.sock
-(папку run/ видит только сайт). Каждый запрос несёт токен X-Bridge-Token (CLAUDE_BRIDGE_TOKEN): сокет могут видеть
-процессы с другим uid, поэтому одного сокета мало — без токена мост не отвечает.
-
-  GET  /meta                         модели, уровни; агенты и машина (+ поля расширения, extension.py)
-  GET  /agents?fresh=1               агенты: установлен, вошёл, модели (agents.py)
-  GET  /agents/{agent}/login         вход в агента: ссылка, код, состояние
-  POST /agents/{agent}/login         {action: start | code | cancel, code?}
-  GET  /limits?agent=claude|codex    лимиты подписки агента на машине: окна, проценты, сброс (limits.py);
-                                     у Claude — и переключатель автосжатия (auto_compact)
-  POST /agents/{agent}/update        обновить CLI агента (claude update / npm -g …@latest); идёт его ход — 409 busy
-  POST /settings                     {auto_compact: bool, chrome: bool, compact_window: int | "auto"} — настройки моста,
-                                     общие на все сессии; compact_window — порог автосжатия в settings.json Claude Code
-  GET  /context?project=             стартовый контекст Claude Code в папке: правила, память, скиллы, MCP, база (context.py)
-  GET  /security?fresh=1             инвентарь для проверки безопасности: обновления, образы, сокеты (security.py)
-  GET  /registry?fresh=1             агенты проектов: реестр .yune/agents.json, вызовы ИИ в коде, расписание (registry.py)
-  GET  /projects                     проекты для новой сессии
-  GET  /branches?project=            ветки git проекта: {current, branches: [{name, when, current, worktree}]}
-  GET  /dirs?path=                   подпапки (окно «Другая папка»)
-  POST /folders                      {path} — папку в проекты
-  GET  /sessions                     список сессий
-  POST /sessions                     {project, agent?, model?, effort?, access?, rules?, branch?, branch_new?} → сессия;
-                                     branch — другая или новая (branch_new) ветка: сессия в своём git worktree; rules — права
-                                     агента Yune (rules.py), мост проверяет каждое действие
-  GET  /sessions/{id}?before=&limit= сессия + события
-  POST /sessions/{id}/send           {text, files?: [fid], answer?: {mode, rules, short}, mode?: auto | now | later}
-                                     answer — режим ответа на сайте; агент работает — сообщение в очередь (auto)
-  POST /sessions/{id}/queue          {qid, op: edit | hold | cancel | now, text?}   отложенное сообщение
-  POST /sessions/{id}/resume         {when: now | auto | cancel}   после лимита / ошибки: сразу или когда восстановится
-  POST /sessions/{id}/upload?name=   тело — байты файла → {fid, name, mime, size}
-  GET  /sessions/{id}/files/{fid}    файл сессии (присланный владельцем или показанный Claude)
-  POST /sessions/{id}/answer         {rid, answers: {вопрос: ответ}}
-  POST /sessions/{id}/secret         {rid, value} | {rid, cancel: true}
-  POST /sessions/{id}/asksecret      {name, purpose, path, wait} → {state: waiting | saved | declined | failed, …}
-  POST /sessions/{id}/permit         {rid, decision: allow | deny | all, text?}   ответ на просьбу разрешения (режим ask)
-  POST /sessions/{id}/stop | compact | delete
-  POST /sessions/{id}/ultrareview    {args?, confirm} — «/code-review ultra» (Claude Code): confirm false — превью от Claude
-                                     Code (что проверит, примерная цена), ничего не запускает; true — платный запуск в облаке,
-                                     находки придут в сессию сами
-  POST /sessions/{id}/rewind         {event_id, text?, files?: [fid], answers?: {вопрос: ответ}, answer?}   откат до сообщения/вопроса
-  POST /sessions/{id}/snooze         {on: bool}   «Отложить» на сайте — автосжатие такую не трогает
-  POST /sessions/{id}/rename         {title, if_title?}   if_title — только если название всё ещё такое (автоназвание)
-  POST /sessions/{id}/settings       {model?, effort?, access?: full | ask | read}   access — режим доступа сессии
-  POST /sessions/{id}/handoff        {agent, model?, effort?} → новая сессия с выжимкой этой
-  GET  /events                       SSE: все события всех сессий
-"""
 from __future__ import annotations
 
 import asyncio
@@ -68,7 +19,6 @@ def _under(path: str, base: str) -> bool:
 
 
 def _strip_loc(path: str) -> str:
-    """Убрать file:// и суффикс номера строки (:12, :12:5, :12-30, #L12-L30)."""
     import re
     from urllib.parse import unquote
     p = path.strip().strip("`'\"")
@@ -82,8 +32,6 @@ def _strip_loc(path: str) -> str:
 
 
 def _find_in_tree(root: str, rel: str, max_depth: int = 6, max_entries: int = 15000) -> str | None:
-    """Найти относительный путь или имя файла внутри папки сессии (когда агент дал `app.js` или `src/app.js` без
-    верхней подпапки). Обход по уровням с ограничением глубины и числа записей, без .git/node_modules."""
     import collections
     want = os.path.normpath(rel.replace("\\", os.sep).replace("/", os.sep)).strip(os.sep)
     if not want or want in (".", "..") or want.startswith(".." + os.sep):
@@ -123,9 +71,6 @@ def _find_in_tree(root: str, rel: str, max_depth: int = 6, max_entries: int = 15
 
 
 def _resolve_local(cwd: str, path: str) -> str:
-    """Найти существующий файл/папку в пределах папки сессии, домашней папки пользователя или временной папки:
-    агент часто даёт абсолютный путь в ~/Desktop или /tmp, путь с дублированием имени папки проекта (`bot/…` при cwd
-    `…/bot`) или короткий относительный путь внутри проекта."""
     import tempfile
     raw = path.strip()
     if not raw or len(raw) > 4096 or "\0" in raw:
@@ -161,11 +106,9 @@ def _resolve_local(cwd: str, path: str) -> str:
             if not any(_under(rp, base) for base in allowed):
                 raise BridgeError("outside: path is outside allowed folders")
             continue
-        # 1) прямо от папки сессии
         hit = ok(os.path.join(root, expanded))
         if hit:
             return hit
-        # 2) от предков папки сессии (до 4 уровней внутри домашней: `pkg/app.py` при cwd `…/repo/pkg` или соседний файл в репо)
         anc = os.path.dirname(root)
         for _ in range(4):
             if not anc or anc == os.path.dirname(anc) or not any(_under(anc, base) for base in allowed):
@@ -174,12 +117,10 @@ def _resolve_local(cwd: str, path: str) -> str:
             if hit:
                 return hit
             anc = os.path.dirname(anc)
-        # 3) от домашней папки (например `Desktop/file.pdf` без `~/`)
         if home != root:
             hit = ok(os.path.join(home, expanded))
             if hit:
                 return hit
-        # 4) поиск по дереву папки сессии (короткий путь или имя файла без верхних подпапок)
         found = _find_in_tree(root, expanded)
         if found:
             hit = ok(found)
@@ -192,9 +133,6 @@ def _resolve_local(cwd: str, path: str) -> str:
 
 
 async def open_local(cwd: str, path: str, reveal: bool = False) -> None:
-    """Открыть файл или папку из ленты сессии на этой машине — программой по умолчанию (macOS — open, Windows —
-    startfile, Linux — xdg-open); reveal — показать в Finder / Проводнике. В пределах папки сессии, домашней папки
-    или временной папки. Машина без экрана (сервер) — ошибка: открывать некому."""
     import sys
     full = await asyncio.to_thread(_resolve_local, cwd, path)
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
@@ -203,7 +141,7 @@ async def open_local(cwd: str, path: str, reveal: bool = False) -> None:
         if reveal:
             await asyncio.create_subprocess_exec("explorer", "/select," + full)
         else:
-            os.startfile(full)  # type: ignore[attr-defined]  # noqa: S606
+            os.startfile(full)  # type: ignore
         return
     if sys.platform == "darwin":
         cmd = ["open", "-R", full] if reveal else ["open", full]
@@ -213,14 +151,14 @@ async def open_local(cwd: str, path: str, reveal: bool = False) -> None:
     try:
         _, err = await asyncio.wait_for(proc.communicate(), 10)
     except asyncio.TimeoutError:
-        return                                   # программа открылась и держит процесс — это нормально
+        return
     if proc.returncode:
         raise BridgeError((err or b"").decode(errors="replace").strip()[:200] or "didn't open")
 
 log = logging.getLogger("claude_bridge")
 SOCKET = os.path.join(DATA, "run", "bridge.sock")
 PING_SEC = 20
-TRIM_KEY = 5000       # ключ ответа — текст вопроса; сверяет с полным текстом sessions.match_answers
+TRIM_KEY = 5000
 
 
 def _json(data: dict, status: int = 200) -> web.Response:
@@ -271,8 +209,6 @@ def make_app(bridge: Bridge) -> web.Application:
 
     async def agent_update(request):
         agent = request.match_info["agent"]
-        # идёт ход этого агента — не трогаем (обновление подменило бы CLI под работающей сессией); сайт повторит позже.
-        # waiting (сессия ждёт ответа на вопрос/разрешение, в т.ч. отложенная) обновлению не мешает
         if any((x.row.get("agent") or "claude") == agent and x.status == "running" for x in bridge.sessions.values()):
             return _json({"ok": False, "error": "busy"}, 409)
         try:
@@ -298,15 +234,18 @@ def make_app(bridge: Bridge) -> web.Application:
         body = await _body(request)
         if "auto_compact" in body:
             bridge.set_setting("auto_compact", "1" if body["auto_compact"] else "0")
+        if "drop_merged_branches" in body:
+            bridge.set_setting("drop_merged_branches", "1" if body["drop_merged_branches"] else "0")
         if "chrome" in body and bool(body["chrome"]) != bridge.chrome:
             bridge.set_setting("chrome", "1" if body["chrome"] else "0")
             await bridge.restart_idle()
-        if "compact_window" in body:            # порог автосжатия Claude Code (его settings.json, autoCompactWindow)
+        if "compact_window" in body:
             try:
                 await asyncio.to_thread(agents.set_claude_compact_window, body["compact_window"])
             except (ValueError, OSError) as e:
                 return _json({"ok": False, "error": str(e)}, 400)
         return _json({"ok": True, "auto_compact": bridge.auto_compact, "chrome": bridge.chrome,
+                      "drop_merged_branches": bridge.drop_merged_branches,
                       "compact_window": agents.claude_compact_window()})
 
     async def security_get(request):
@@ -353,8 +292,8 @@ def make_app(bridge: Bridge) -> web.Application:
 
     async def project_icon_set(request):
         project = request.query.get("path") or ""
-        theme = "dark" if request.query.get("theme") == "dark" else None      # картинка для тёмной темы
-        mono = request.query.get("mono") == "1"                               # одноцветный SVG — красит сайт
+        theme = "dark" if request.query.get("theme") == "dark" else None
+        mono = request.query.get("mono") == "1"
         try:
             if request.content_type == "application/json":
                 body = await _body(request)
@@ -381,7 +320,6 @@ def make_app(bridge: Bridge) -> web.Application:
         return _json({"ok": True, "project": card})
 
     async def dir_find(request):
-        """Папка по имени (перетащили из Finder — браузер отдаёт только имя и что внутри): Spotlight, иначе обход."""
         body = await _body(request)
         inside = body.get("inside") if isinstance(body.get("inside"), list) else []
         found = await asyncio.to_thread(projects.find, str(body.get("name") or ""), [str(x) for x in inside[:60]])
@@ -415,7 +353,7 @@ def make_app(bridge: Bridge) -> web.Application:
             if branch_auto and not branch:
                 branch = "task-" + time.strftime("%m%d-%H%M")
             tree = None
-            if branch:                          # другая или новая ветка — своя папка worktree; git — не в цикле событий
+            if branch:
                 try:
                     tree = await asyncio.to_thread(projects.branch_dir, project, branch, branch_new)
                 except ValueError as e:
@@ -514,14 +452,14 @@ def make_app(bridge: Bridge) -> web.Application:
                 if value is not None and not value.strip():
                     return _error("empty key")
                 session.resolve(str(body.get("rid")), "secret", value)
-            elif name == "asksecret":          # агент просит ключ через MCP Yune (request_secret) — карточка в ленте
+            elif name == "asksecret":
                 try:
                     wait = min(max(float(body.get("wait") or 45), 1), 240)
                 except (TypeError, ValueError):
                     wait = 45
                 return _json({"ok": True, **await session.ask_secret(
                     str(body.get("name") or ""), str(body.get("purpose") or "")[:600], str(body.get("path") or "")[:1000], wait)})
-            elif name == "askpayment":         # агент прислал платёжку через MCP (request_payment) — карточка в ленте
+            elif name == "askpayment":
                 payment = body.get("payment")
                 if not isinstance(payment, dict) or not payment.get("id"):
                     return _error("payment object with id is required")
@@ -529,12 +467,12 @@ def make_app(bridge: Bridge) -> web.Application:
                     wait = min(max(float(body.get("wait") or 45), 1), 240)
                 except (TypeError, ValueError):
                     wait = 45
-                try:                           # через сколько секунд заявка истечёт (сайт считает по своим часам)
+                try:
                     ttl = min(max(float(body.get("ttl") or 1800), 1), 86400)
                 except (TypeError, ValueError):
                     ttl = 1800.0
                 return _json({"ok": True, **await session.ask_payment(payment, wait, ttl)})
-            elif name == "payment":            # сайт прислал итог решения владельца или payment_report
+            elif name == "payment":
                 rid = str(body.get("rid") or "")
                 payment = body.get("payment")
                 if not rid or not isinstance(payment, dict):
@@ -547,20 +485,19 @@ def make_app(bridge: Bridge) -> web.Application:
                     return _error("decision — allow | deny | all")
                 said = " ".join(str(body.get("text") or "").split())[:2000] if decision == "deny" else ""
                 session.resolve(str(body.get("rid")), "permission", {"decision": decision, "text": said})
-            elif name == "background":         # фоновые команды Claude этой сессии — строка «В фоне» на сайте
+            elif name == "background":
                 from .sessions import bg_list
-                # review — идущая облачная проверка: её итог тоже ещё впереди (поручения ждут его, agent_machines)
                 return _json({"ok": True, "items": await bg_list(session.client) if session.client else [],
                               "agents": session.agents_public() if hasattr(session, "agents_public") else [],
                               "review": session.public()["review"]})
-            elif name == "bgstop" and isinstance(body.get("items"), list):   # несколько сразу + строка агенту
+            elif name == "bgstop" and isinstance(body.get("items"), list):
                 if not hasattr(session, "bg_stop_many"):
                     return _error("this agent has no background tasks")
                 done = await session.bg_stop_many(body["items"])
                 if not done:
                     return _error("no such background tasks in this session")
                 return _json({"ok": True, "stopped": done})
-            elif name == "bgstop" and body.get("task"):     # задача агента (субагент, фоновый агент)
+            elif name == "bgstop" and body.get("task"):
                 if not hasattr(session, "stop_agent") or not await session.stop_agent(str(body["task"])):
                     return _error("no such background agent in this session")
             elif name == "bgstop":
@@ -576,7 +513,7 @@ def make_app(bridge: Bridge) -> web.Application:
                 await session.stop()
             elif name == "compact":
                 await session.compact()
-            elif name == "ultrareview":        # «/code-review ultra»: confirm false — превью и цена, true — платный запуск
+            elif name == "ultrareview":
                 return _json({"ok": True, **await session.ultrareview(str(body.get("args") or ""),
                                                                       body.get("confirm") is True),
                               "session": session.public()})
@@ -595,14 +532,13 @@ def make_app(bridge: Bridge) -> web.Application:
                 res = await session.rewind(ev_id, str(body.get("text") or "")[:50000],
                                            [str(f) for f in fids], answers, answer)
                 return _json({"ok": True, **res})
-            elif name == "shell":                # «!» в поле сайта — команда владельца в терминале машины
+            elif name == "shell":
                 return _json({"ok": True, "shid": await session.shell(str(body.get("cmd") or "")[:8000])})
             elif name == "shellstop":
                 await session.shell_stop(str(body.get("shid") or ""))
             elif name == "snooze":
                 on = bool(body.get("on"))
                 bridge.update(session.id, snoozed=1 if on else 0)
-                # отложенную сессию (не в активном ходе) гасим: иначе процесс в waiting остаётся висеть в памяти
                 if on and session.status != "running":
                     await session.close()
             elif name == "rename":
@@ -630,7 +566,7 @@ def make_app(bridge: Bridge) -> web.Application:
             elif name == "delete":
                 await bridge.delete(session.id)
                 return _json({"ok": True})
-            elif name == "export":             # файл с этой машины — сайту (инструменты Yune: медиа и project_file_put)
+            elif name == "export":
                 raw_path = str(body.get("path") or "").strip()
                 if not raw_path:
                     return _error("empty path")
@@ -642,12 +578,12 @@ def make_app(bridge: Bridge) -> web.Application:
                 info = await asyncio.to_thread(bridge.store_file, session.id, path)
                 info.pop("path", None)
                 return _json({"ok": True, **info})
-            elif name == "sendfile":           # показать файл владельцу в ленте (stdio MCP send_file для ACP и Codex)
+            elif name == "sendfile":
                 ev, reply = await asyncio.to_thread(session.file_event, str(body.get("path") or ""),
                                                     str(body.get("caption") or ""), body.get("board"))
                 session._event(ev)
                 return _json({"ok": True, "text": reply, **{k: ev[k] for k in ("fid", "name", "mime", "size") if k in ev}})
-            elif name == "open":               # путь из ленты — открыть на этой машине (как двойной клик в Finder)
+            elif name == "open":
                 await open_local(session.row["cwd"], str(body.get("path") or ""), bool(body.get("reveal")))
             elif name == "handoff":
                 fresh = bridge.handoff(session.id, str(body.get("agent") or ""), body.get("model"), body.get("effort"))
@@ -666,7 +602,7 @@ def make_app(bridge: Bridge) -> web.Application:
                 })
                 return _json({"ok": True, "session": session.public()})
             elif name == "gitstatus":
-                if projects.is_missing_worktree(session.row["cwd"]):    # убран уборкой — значит, чистый; ради показа не возвращаем
+                if projects.is_missing_worktree(session.row["cwd"]):
                     return _json({"ok": True, "is_git": True, "branch": session.row.get("branch") or "", "upstream": "",
                                   "ahead": 0, "behind": 0, "files": [], "total_files": 0, "truncated": False,
                                   "total_add": 0, "total_del": 0})
@@ -944,7 +880,7 @@ async def main() -> None:
         os.unlink(SOCKET)
     site = web.UnixSite(runner, SOCKET)
     await site.start()
-    os.chmod(SOCKET, 0o666)         # папка run/ видна только контейнерам сайта; там процессы от root
+    os.chmod(SOCKET, 0o666)
     from . import sessions as _sessions
     _sessions.LOCAL_BRIDGE = {"socket": SOCKET, "token": TOKEN}
     log.info("listening on %s%s", SOCKET, "" if TOKEN else " — NO TOKEN (CLAUDE_BRIDGE_TOKEN is not set)")

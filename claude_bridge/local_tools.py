@@ -1,9 +1,3 @@
-"""Direct local file, search, git, skill discovery, and shell tools for the bridge.
-
-Exposed as HTTP endpoints (/fs/*) so a remote AI agent can inspect code, edit files,
-run tests/linters, read user instructions/skills (CLAUDE.md, AGENTS.md, SKILL.md),
-and transfer files on the connected machine without requiring an external CLI harness.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -41,7 +35,6 @@ EXEC_DEFAULT_TIMEOUT = 60
 EXEC_MAX_TIMEOUT = 300
 INSTRUCTIONS_TOTAL_MAX = 16 * 1024
 
-# Sensitive credential locations blocked from blind file-tool access
 _SENSITIVE_PARTS = (
     os.sep + ".ssh" + os.sep + "id_",
     os.sep + ".gnupg" + os.sep,
@@ -60,7 +53,7 @@ INSTRUCTION_NAMES = (
 
 
 class ToolPathError(ValueError):
-    """Invalid, missing, or disallowed path."""
+    pass
 
 
 def _under(path: str, base: str) -> bool:
@@ -92,7 +85,6 @@ def _short(path: str, root: str) -> str:
 
 
 def resolve_project(project: str | None) -> tuple[str, bool]:
-    """Return (realpath, whole_machine) for a project id/path."""
     key = (project or "").strip()
     if not key or key == "server":
         card = projects.home_card()
@@ -148,7 +140,6 @@ def _is_readable_skill_or_rule(real: str) -> bool:
 
 def resolve_path(root: str, raw: str, *, whole_machine: bool = False, allow_missing: bool = False,
                  allow_skills: bool = False) -> str:
-    """Resolve raw path safely inside allowed project root (or HOME when whole_machine=True)."""
     text = (raw or "").strip()
     if not text or len(text) > 4096 or "\0" in text:
         raise ToolPathError("invalid or empty path")
@@ -200,8 +191,6 @@ def _atomic_write(path: str, data: bytes) -> None:
             pass
         raise
 
-
-# ── file tools ────────────────────────────────────────────────────────────────────────────────────────────────
 
 def fs_read(project: str, path: str, offset: int = 1, limit: int = 250) -> dict:
     root, whole = resolve_project(project)
@@ -402,7 +391,6 @@ def fs_grep(project: str, pattern: str, path: str = "", glob_pat: str = "",
         except (OSError, subprocess.SubprocessError):
             pass
 
-    # Pure-Python fallback when ripgrep is not installed
     flags = re.IGNORECASE if ignore_case else 0
     try:
         rx = re.compile(pat, flags)
@@ -471,8 +459,6 @@ def fs_grep(project: str, pattern: str, path: str = "", glob_pat: str = "",
     return {"ok": True, "engine": "python", "matches": hits, "truncated": truncated or clipped, "output": text}
 
 
-# ── read-only git inspection ──────────────────────────────────────────────────────────────────────────────────
-
 def fs_git(project: str, op: str, args: str = "") -> dict:
     root, _ = resolve_project(project)
     op = (op or "status").strip().lower()
@@ -482,7 +468,6 @@ def fs_git(project: str, op: str, args: str = "") -> dict:
             tokens = shlex.split(args.strip())
         except ValueError as e:
             raise ToolPathError(f"bad args: {e}") from None
-        # Allow safe read-only flags / paths / refs (block command options that execute external helpers)
         for tok in tokens[:8]:
             if tok.startswith(("--ext-diff", "--textconv", "-c", "--exec", "--upload-pack", "--receive-pack")):
                 raise ToolPathError(f"disallowed git flag: {tok}")
@@ -508,8 +493,6 @@ def fs_git(project: str, op: str, args: str = "") -> dict:
     return {"ok": res.returncode == 0, "code": res.returncode, "op": op, "truncated": truncated, "output": out}
 
 
-# ── user instructions & skills discovery (CLAUDE.md, AGENTS.md, SKILL.md) ────────────────────────────────────
-
 def _parse_skill_meta(path: str) -> tuple[str, str]:
     try:
         text = open(path, encoding="utf-8", errors="replace").read(8192)
@@ -525,7 +508,6 @@ def _parse_skill_meta(path: str) -> tuple[str, str]:
 
 
 def fs_skills(project: str) -> dict:
-    """Discover project/user instruction files (CLAUDE.md, AGENTS.md, ...) and SKILL.md catalogs."""
     root, _ = resolve_project(project)
     seen_inst: set[str] = set()
     instructions: list[dict] = []
@@ -552,7 +534,6 @@ def fs_skills(project: str) -> dict:
         instructions.append({"path": _short(real, root), "abs_path": real, "scope": scope,
                              "size": size, "content": preview})
 
-    # Project + ancestor instruction files up to HOME
     cur = root
     chain: list[str] = []
     while True:
@@ -566,7 +547,6 @@ def fs_skills(project: str) -> dict:
         for name in INSTRUCTION_NAMES:
             add_inst(os.path.join(d, name), scope)
 
-    # Global user instruction files
     for global_fp in (
         os.path.join(HOME, ".claude", "CLAUDE.md"),
         os.path.join(HOME, ".codex", "AGENTS.md"),
@@ -575,7 +555,6 @@ def fs_skills(project: str) -> dict:
     ):
         add_inst(global_fp, "user")
 
-    # Skills: project-level first, then user-level across common harness directories
     skill_globs = [
         ("project", os.path.join(root, ".claude", "skills", "*", "SKILL.md")),
         ("project", os.path.join(root, ".agents", "skills", "*", "SKILL.md")),
@@ -601,8 +580,6 @@ def fs_skills(project: str) -> dict:
                            "path": _short(real, root), "abs_path": real})
     return {"ok": True, "project": _short(root, root), "instructions": instructions, "skills": skills[:120]}
 
-
-# ── direct shell execution (no external agent process required) ──────────────────────────────────────────────
 
 def _shell_argv(cmd: str) -> list[str]:
     if os.name == "nt":
@@ -655,7 +632,6 @@ async def fs_exec(project: str, cmd: str, timeout: int = EXEC_DEFAULT_TIMEOUT) -
             if not buf:
                 break
             text = dec.decode(buf)
-            # Keep bounded memory (up to 4x EXEC_MAX_BYTES so head+tail clip keeps recent output)
             chunks.append(text)
             size += len(text)
             while size > EXEC_MAX_BYTES * 4 and len(chunks) > 2:
@@ -687,8 +663,6 @@ async def fs_exec(project: str, cmd: str, timeout: int = EXEC_DEFAULT_TIMEOUT) -
             "elapsed_ms": int((time.monotonic() - t0) * 1000), "truncated": truncated, "output": out}
 
 
-# ── file transfer ────────────────────────────────────────────────────────────────────────────────────────────
-
 def fs_get_file(project: str, path: str) -> tuple[bytes, str, str]:
     root, whole = resolve_project(project)
     real = resolve_path(root, path, whole_machine=whole)
@@ -713,8 +687,6 @@ def fs_put_file(project: str, path: str, data: bytes) -> dict:
     _atomic_write(real, data)
     return {"ok": True, "path": _short(real, root), "bytes": len(data)}
 
-
-# ── session workspace: git changes, file browser, quick terminal ───────────────────────────────────────────────
 
 WS_DIFF_MAX_BYTES = 96 * 1024
 WS_DIFF_MAX_LINES = 1800
@@ -970,7 +942,6 @@ def ws_git_diff(cwd: str, rel_path: str | None = None) -> dict:
     target_rel = None
     if rel_path:
         real, target_rel = _ws_resolve(top, rel_path)
-    # Check if HEAD exists; on fresh repos without commits fall back to `git diff`
     has_head = _git_run(top, ["rev-parse", "--verify", "HEAD"], timeout=5)[0] == 0
     args = ["diff", "--no-color", "-U3"] + (["HEAD"] if has_head else [])
     if target_rel:
@@ -984,7 +955,6 @@ def ws_git_diff(cwd: str, rel_path: str | None = None) -> dict:
         truncated = True
     files, lines_cut = _parse_unified_diff(out)
     truncated = truncated or lines_cut
-    # If a specific untracked file was requested and produced empty diff, synthesize pure "+" hunk
     if target_rel and not files:
         real = os.path.join(top, target_rel)
         if os.path.isfile(real):
@@ -1121,7 +1091,6 @@ def ws_files(cwd: str, rel_dir: str = "", query: str = "") -> dict:
     target, norm_dir = _ws_resolve(root, rel_dir, allow_dir=True)
     if not os.path.isdir(target):
         raise ToolPathError("directory not found")
-    # Fast git status overlay so modified/untracked files show M/A/U markers
     git_map: dict[str, str] = {}
     top = _git_toplevel(root)
     if top:
@@ -1223,7 +1192,6 @@ WS_WRITE_MAX_BYTES = 1_000_000
 
 
 def ws_file_write(cwd: str, rel_path: str, content: str) -> dict:
-    """Атомарная запись текстового файла внутри рабочей папки сессии (быстрый редактор в Files)."""
     real, norm = _ws_resolve(cwd, rel_path)
     if norm == ".git" or norm.startswith(".git/"):
         raise ToolPathError("cannot edit files inside .git")
@@ -1257,7 +1225,6 @@ WS_UNTRACKED_MAX_TOTAL = 128_000
 
 
 def ws_git_export_patch(cwd: str) -> dict:
-    """Экспорт незакоммиченных изменений (git diff HEAD + безопасные текстовые untracked-файлы) для cross-machine handoff."""
     root = _ws_root(cwd)
     top = _git_toplevel(root)
     if not top:
@@ -1319,7 +1286,6 @@ def ws_git_export_patch(cwd: str) -> dict:
 
 
 def ws_git_apply_patch(cwd: str, patch: str = "", untracked: list[dict] | None = None) -> dict:
-    """Применить git-патч и untracked-файлы на целевой машине при cross-machine handoff."""
     root = _ws_root(cwd)
     top = _git_toplevel(root) or root
     applied_patch = False

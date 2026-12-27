@@ -1,11 +1,3 @@
-"""A key the owner typed on the site — straight into an env file on this machine (Yune MCP tool request_secret).
-
-The agent asks through Yune (the site calls POST /sessions/{id}/asksecret), the owner sees a closed field in the session
-feed, the value goes site → bridge → file. It never reaches the agent, the feed, the bridge database or a log: the agent
-gets only the variable name and the path.
-
-Only env files (.env, .env.local, prod.env…), never a file git tracks: the value would leave with the next commit.
-"""
 from __future__ import annotations
 
 import os
@@ -24,7 +16,6 @@ class SecretError(Exception):
 
 
 def _git(path: str, *args: str) -> int | None:
-    """Exit code of a git check on this file; None — not a repository or no git."""
     try:
         return subprocess.run(["git", "-C", os.path.dirname(path), *args, path], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=10).returncode
@@ -33,7 +24,6 @@ def _git(path: str, *args: str) -> int | None:
 
 
 def resolve(cwd: str, raw: str) -> str:
-    """Env file the agent named → absolute path; SecretError says what is wrong with it."""
     path = os.path.expanduser(raw.strip() or ".env")
     path = os.path.realpath(path if os.path.isabs(path) else os.path.join(cwd, path))
     base = os.path.basename(path)
@@ -49,7 +39,6 @@ def resolve(cwd: str, raw: str) -> str:
 
 
 def unignored(path: str) -> bool:
-    """The file is inside a git repository and is not ignored there (check-ignore: 0 ignored, 1 not, 128 no repo)."""
     return _git(path, "check-ignore", "-q", "--") == 1
 
 
@@ -64,7 +53,6 @@ def quote(value: str) -> str:
 
 
 def save(path: str, name: str, value: str) -> bool:
-    """NAME=value: replace the line with this name or append. True — the variable was there. A new file gets mode 600."""
     value = value.strip()
     if not value or len(value) > MAX_VALUE or any(ord(c) < 32 for c in value):
         raise SecretError("empty value, a line break inside, or too long")

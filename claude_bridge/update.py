@@ -1,26 +1,3 @@
-"""Сборка моста и самообновление на ПК (remote.py).
-
-Сборка (build) — хеш файлов моста: модули пакета из белого списка PACKAGE и requirements.txt. Один алгоритм на всё:
-архив, который отдаёт сайт, релиз открытого репозитория и checkout — у одинаковых файлов одинаковый хеш, его можно
-пересчитать самому:
-
-  python -m claude_bridge.update --build            сборка этой папки (checkout или установленный мост)
-  python -m claude_bridge.update --check [СБОРКА]   файлы совпадают со сборкой (без аргумента — с build.txt), иначе код 1
-  python -m claude_bridge.update --pin github       обновляться только релизами открытого репозитория
-
-Самообновление: сайт при подключении видит сборку моста (hello: build, caps) и, если она не та, шлёт
-{"t": "update", "build", "source"?}. Мост дожидается, пока ни одна сессия не работает (перезапуск оборвал бы ход),
-качает архив, сам пересчитывает хеш содержимого (не совпал со сборкой — отказ, старый мост цел), раскладывает его поверх
-своей папки, ставит зависимости, если они поменялись, и перезапускается на месте (os.execv — та же команда, тот же
-автозапуск: systemd, launchd, Планировщик).
-
-Откуда архив: source "github" — релиз открытого репозитория с тегом = сборка (адрес зашит здесь, сайт его не задаёт);
-иначе — с сайта (/connect/bridge.zip). После установки с GitHub мост закрепляет источник (файл update-source в папке
-настроек): дальше он берёт обновления только с GitHub, что бы ни прислал сайт, — сайт не может подсунуть код, которого
-нет в открытом репозитории.
-
-Папка моста внутри git-репозитория (разработка, checkout) — не трогаем: там код ведёт git, а не сайт.
-"""
 from __future__ import annotations
 
 import argparse
@@ -40,7 +17,6 @@ log = logging.getLogger("claude_bridge")
 PKG = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(PKG)
 NAME = "claude_bridge"
-# модули моста — всё, что входит в сборку; новый модуль — сюда (иначе его не будет ни в архиве, ни в репозитории)
 PACKAGE = ("__init__.py", "acp.py", "acp_session.py", "agents.py", "awake.py", "codex_session.py", "context.py",
            "envfile.py", "extension.py", "limits.py", "local_models.py", "local_tools.py", "mcp_stdio.py", "outside.py", "pi_session.py", "projects.py", "registry.py", "remote.py", "rewind.py", "rules.py", "runtime.py", "security.py", "server.py", "sessions.py", "slhdsa.py",
            "update.py", "yune_plugin.py")
@@ -48,11 +24,8 @@ REQUIREMENTS = "requirements.txt"
 REPO = "ronskii2/yune-bridge"
 RELEASE_URL = "https://github.com/" + REPO + "/releases/download/{build}/yune-bridge.zip"
 ASSET_URL = "https://github.com/" + REPO + "/releases/download/{build}/{name}"
-# Release signing key(s): SLH-DSA-SHAKE-256s public keys (hex, 64 bytes). The secret key never touches the server —
-# it is derived from a password kept offline by the owner (sign_release.py). Empty — signatures are not required yet.
-# Rotation: add the new key here in a release signed with the old one, then drop the old one.
 RELEASE_KEYS: tuple[str, ...] = (
-    "c88a928ec1fef03d4ccbc9ad4e2dc6f30d965255934008cedc2ac07fd49678126670d8d0545e68ea919255252aa64be6742dd435ddc9f8a10777e1adaf60fe16",   # owner, 05.12.2026 (Bitwarden: Yune bridge release key)
+    "c88a928ec1fef03d4ccbc9ad4e2dc6f30d965255934008cedc2ac07fd49678126670d8d0545e68ea919255252aa64be6742dd435ddc9f8a10777e1adaf60fe16",
 )
 RELEASE_CTX = b"yune-bridge/release/v1"
 MANIFEST_RE = re.compile(rb"\Ayune-bridge release v1\nbuild ([0-9a-f]{12})\ncontent ([0-9a-f]{64})\nseq ([0-9]{1,15})\n\Z")
@@ -62,7 +35,7 @@ IDLE_CHECK_SEC = 5
 PIP_TIMEOUT_SEC = 900
 DATA = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
 PIN = os.path.join(DATA, "update-source")
-SEQ = os.path.join(DATA, "release-seq")          # last installed signed release: "<seq> <build>" (anti-rollback)
+SEQ = os.path.join(DATA, "release-seq")
 
 
 def _read(path: str) -> str:
@@ -76,12 +49,7 @@ def _read(path: str) -> str:
 BUILD = _read(os.path.join(PKG, "build.txt"))
 
 
-# ── сборка: файлы и хеш ──────────────────────────────────────────────────────────────────────────────────────
-
 def bundle(root: str | None = None) -> list[tuple[str, bytes]]:
-    """Файлы сборки в раскладке архива: claude_bridge/<модуль> и requirements.txt. root — папка, где лежит пакет
-    (по умолчанию — эта). requirements.txt — рядом с пакетом (checkout, установленный мост) или внутри пакета
-    (дерево-источник, из которого собирается репозиторий)."""
     root = root or APP
     pkg = os.path.join(root, NAME)
     files = []
@@ -97,7 +65,6 @@ def bundle(root: str | None = None) -> list[tuple[str, bytes]]:
 
 
 def content_of(files: list[tuple[str, bytes]]) -> str:
-    """sha256 по парам (имя в архиве, sha256 содержимого) в порядке имён — полный (его подписывает владелец)."""
     h = hashlib.sha256()
     for name, data in sorted(files):
         h.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
@@ -105,14 +72,10 @@ def content_of(files: list[tuple[str, bytes]]) -> str:
 
 
 def build_of(files: list[tuple[str, bytes]]) -> str:
-    """Сборка — первые 12 знаков content_of (имя релиза; для подписи мало — подписывается полный хеш)."""
     return content_of(files)[:12]
 
 
-# ── подпись релиза: манифест (сборка, полный хеш, номер) + SLH-DSA владельца ───────────────────────────────────
-
 def manifest(files: list[tuple[str, bytes]], seq: int) -> bytes:
-    """Текст, который подписывает владелец. seq растёт с каждым релизом — мост не откатится на старый подписанный."""
     return (f"yune-bridge release v1\nbuild {build_of(files)}\ncontent {content_of(files)}\nseq {seq}\n").encode()
 
 
@@ -124,13 +87,11 @@ def parse_manifest(text: bytes) -> dict:
 
 
 def signed_by(text: bytes, sig: bytes, keys: tuple[str, ...] | None = None) -> bool:
-    """Подпись манифеста сделана одним из ключей релизов (RELEASE_KEYS)."""
     slhdsa = _slhdsa()
     return any(slhdsa.verify(text, sig, bytes.fromhex(k), RELEASE_CTX) for k in (RELEASE_KEYS if keys is None else keys))
 
 
 def _slhdsa():
-    """slhdsa рядом с этим файлом: и как claude_bridge.slhdsa, и когда update.py загружен по пути (export.py)."""
     if __package__:
         from . import slhdsa
         return slhdsa
@@ -150,8 +111,6 @@ def installed_seq() -> tuple[int, str]:
 
 
 def check_release(files: list[tuple[str, bytes]], text: bytes, sig: bytes) -> dict:
-    """Подпись владельца на ровно этих файлах и не откат: номер больше установленного (тот же номер — только та же
-    сборка). Не сошлось — исключение."""
     if not signed_by(text, sig):
         raise RuntimeError("release signature: invalid or not by the release key")
     rel = parse_manifest(text)
@@ -164,7 +123,6 @@ def check_release(files: list[tuple[str, bytes]], text: bytes, sig: bytes) -> di
 
 
 def remember(rel: dict | None) -> None:
-    """После установки: номер подписанного релиза — дальше мост не возьмёт релиз старше."""
     if rel:
         os.makedirs(DATA, exist_ok=True)
         tmp = SEQ + ".new"
@@ -174,7 +132,6 @@ def remember(rel: dict | None) -> None:
 
 
 def archive(files: list[tuple[str, bytes]], build: str) -> bytes:
-    """Архив сборки: файлы + claude_bridge/build.txt. Даты в архиве постоянные — у одной сборки один и тот же zip."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in sorted(files) + [(f"{NAME}/build.txt", build.encode())]:
@@ -186,8 +143,6 @@ def archive(files: list[tuple[str, bytes]], build: str) -> bytes:
 
 
 def unpack(data: bytes) -> tuple[str, list[tuple[str, bytes]]]:
-    """Проверить архив: только файлы сборки (пакет без подпапок и requirements.txt), хеш содержимого = build.txt.
-    Возвращает (сборка, файлы); не сошлось — исключение."""
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         files, declared = [], ""
         for info in z.infolist():
@@ -210,10 +165,7 @@ def unpack(data: bytes) -> tuple[str, list[tuple[str, bytes]]]:
     return actual, files
 
 
-# ── самообновление ───────────────────────────────────────────────────────────────────────────────────────────
-
 def managed() -> str | None:
-    """Почему обновлять нельзя (None — можно): мост из git-репозитория обновляет git, не сайт."""
     d = APP
     while True:
         if os.path.exists(os.path.join(d, ".git")):
@@ -225,7 +177,6 @@ def managed() -> str | None:
 
 
 def pinned() -> str:
-    """Закреплённый источник обновлений: "github" | "" (какой скажет сайт)."""
     return "github" if _read(PIN) == "github" else ""
 
 
@@ -239,14 +190,10 @@ def pin(source: str) -> None:
 
 
 def busy(bridge) -> bool:
-    """True, если хотя бы одна сессия буквально сейчас выполняет ход (running).
-    Сессии в waiting (ждут ответа владельца на вопрос/разрешение) не блокируют обновление: они могут висеть часами,
-    а после перезапуска моста карточка вопроса остаётся открытой и ответ продолжает сессию."""
     return any(getattr(s, "status", "idle") == "running" for s in list(bridge.sessions.values()))
 
 
 async def wait_idle(bridge) -> None:
-    """Ждать, пока ни одна сессия не выполняет ход (running)."""
     while busy(bridge):
         await asyncio.sleep(IDLE_CHECK_SEC)
 
@@ -255,7 +202,6 @@ async def _get(session, url: str, limit: int) -> bytes:
     async with session.get(url) as resp:
         if resp.status != 200:
             raise RuntimeError(f"{url}: HTTP {resp.status}")
-        # целиком, кусками: content.read(n) отдаёт только то, что уже пришло (первые ~10 КБ архива — «not a zip file»)
         data = bytearray()
         async for chunk in resp.content.iter_chunked(1 << 16):
             data += chunk
@@ -265,10 +211,6 @@ async def _get(session, url: str, limit: int) -> bytes:
 
 
 async def fetch(site: str, session, build: str, source: str) -> tuple[list[tuple[str, bytes]], dict | None]:
-    """Скачать архив сборки build и проверить его. source "github" — релиз открытого репозитория (session — без
-    заголовков сайта), иначе — сайт. Хеш содержимого должен совпасть и с build.txt, и с build. Есть ключ релизов
-    (RELEASE_KEYS) — ещё и подпись владельца (release.txt + release.sig рядом с архивом) и запрет отката.
-    Возвращает (файлы, подписанный релиз | None) — релиз передать в remember() после установки."""
     if not BUILD_RE.match(build):
         raise RuntimeError(f"bad build {build[:40]!r}")
     if source == "github":
@@ -287,8 +229,6 @@ async def fetch(site: str, session, build: str, source: str) -> tuple[list[tuple
 
 
 async def install(files: list[tuple[str, bytes]]) -> None:
-    """Разложить проверенные файлы сборки поверх папки моста; зависимости — если requirements.txt поменялся.
-    Ошибка — исключение, старый мост цел (зависимости ставятся до замены файлов)."""
     tmp = tempfile.mkdtemp(prefix="yune-bridge-")
     try:
         for name, data in files:
@@ -300,7 +240,7 @@ async def install(files: list[tuple[str, bytes]]) -> None:
         with open(os.path.join(tmp, NAME, "build.txt"), "w", encoding="utf-8") as f:
             f.write(build)
         new_req = _read(os.path.join(tmp, REQUIREMENTS))
-        if new_req != _read(os.path.join(APP, REQUIREMENTS)):     # сначала зависимости: не встали — файлы моста не тронуты
+        if new_req != _read(os.path.join(APP, REQUIREMENTS)):
             shutil.copy2(os.path.join(tmp, REQUIREMENTS), os.path.join(APP, REQUIREMENTS + ".new"))
             await _pip(os.path.join(APP, REQUIREMENTS + ".new"))
             os.replace(os.path.join(APP, REQUIREMENTS + ".new"), os.path.join(APP, REQUIREMENTS))
@@ -310,15 +250,13 @@ async def install(files: list[tuple[str, bytes]]) -> None:
             tmp_dst = os.path.join(PKG, name + ".new")
             shutil.copy2(os.path.join(src, name), tmp_dst)
             os.replace(tmp_dst, os.path.join(PKG, name))
-        for name in os.listdir(PKG):         # модули, которых в новой сборке нет, — убрать (не подхватились бы старые)
+        for name in os.listdir(PKG):
             if name.endswith(".py") and name not in fresh:
                 os.remove(os.path.join(PKG, name))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# Пакеты — с PyPI без настроек pip человека (чужой индекс в pip.conf, который не открывается, вешал установку на
-# повторах); не вышло — ещё раз по его настройкам (своё зеркало, прокси). Как в install.sh / install.ps1
 PYPI = ["--isolated", "--index-url", "https://pypi.org/simple", "--retries", "2", "--timeout", "20"]
 
 
@@ -342,13 +280,10 @@ async def _pip_run(opts: list[str], requirements: str) -> None:
 
 
 def restart() -> None:
-    """Перезапуск на месте: тот же интерпретатор и команда, папка моста — рабочая (python -m claude_bridge.remote).
-    Mac и Linux — execv (тот же процесс для systemd и launchd); Windows — новый процесс, этот выходит: execv там не
-    дружит с пробелами в пути (C:\\Users\\Имя Фамилия)."""
     from . import runtime
     os.chdir(APP)
     args = [sys.executable, "-m", "claude_bridge.remote", "run"]
-    if runtime.swap():                    # готово новое окружение — мост стартует уже на нём
+    if runtime.swap():
         args[0] = runtime.venv_python(runtime.VENV)
     log.info("bridge updated — restarting")
     if os.name == "nt":

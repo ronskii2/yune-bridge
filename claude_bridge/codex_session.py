@@ -1,25 +1,3 @@
-"""Сессия Codex: ход — процесс `codex exec --json` (следующие ходы — `codex exec resume <thread>`), лента — те же
-события, что у Claude Code (sessions.py), поэтому сайт рисует её тем же кодом.
-
-Codex сам держит историю треда (~/.codex/sessions), мост — только id треда (столбец claude_id: у Claude это id
-сессии для resume, у Codex — id треда). Процесс живёт один ход: ответ готов — процесс вышел. Сообщение во время
-хода ждёт в очереди моста (sessions.py, outbox) и уходит следующим ходом; «отправить сейчас» прерывает ход — посреди
-хода Codex сообщений не берёт. «Стоп» — SIGINT процессу (Codex сохраняет тред), через 5 с — kill. «You've hit your
-usage limit» — событие limit, как у Claude (время обновления Codex пишет по-разному — автопродолжение раз в полчаса).
-
-Codex в режиме exec не спрашивает вопросов и ключей: вопросы — обычным текстом в ответе, ключи владелец кладёт сам.
-Доступ — режим сессии (sessions.ACCESS, столбец access), со следующего хода: full (по умолчанию) — как у Claude Code в
-мосте, без песочницы и подтверждений (--dangerously-bypass-approvals-and-sandbox); ask — песочница workspace-write
-(правки только в папке проекта, без сети): подтверждать по одному exec не умеет, сайт так и подписывает; read —
-песочница read-only. Песочница — через -c sandbox_mode: у `exec resume` нет флага --sandbox.
-
-События `codex exec --json` → лента:
-  item.completed agent_message     → text            reasoning          → в ленту не идёт (мысли — внутри агента)
-  item.started   command_execution → tool Bash       item.completed     → tool_result (вывод, код выхода)
-  item.completed file_change       → tool Edit/Write/Delete на каждый файл
-  mcp_tool_call → tool mcp__<сервер>__<тул> + tool_result;  web_search → tool WebSearch;  todo_list → tool TodoWrite
-  turn.completed → result (cost 0 — подписка; context — доля окна модели);  turn.failed / error → error + result
-"""
 from __future__ import annotations
 
 import asyncio
@@ -53,24 +31,21 @@ def preamble() -> str:
 
 STOP_GRACE = 5
 STOPPED = "Stopped"
-STOP_NOTE = {"kind": "note", "code": "stopped", "text": STOPPED}   # заметка «остановлено» — сайт переводит по code
+STOP_NOTE = {"kind": "note", "code": "stopped", "text": STOPPED}
 NO_MODEL = "no such model"
 
 
 def note_next(name: str) -> dict:
-    """Заметка в ленте: со следующего хода — эта модель (общая для Codex, Gemini и агентов ACP)."""
     return {"kind": "note", "code": "next", "what": name, "text": f"Next: {name}"}
-# Режим доступа → флаги хода. approval_policy never: в exec подтверждать некому — что песочница не пускает, просто не выходит
 ACCESS_ARGS = {
     "full": ["--dangerously-bypass-approvals-and-sandbox"],
     "ask": ["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
             "-c", "sandbox_workspace_write.network_access=false"],
     "read": ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"'],
-    # auto — как codex --full-auto: песочница проекта, сеть открыта (подтверждать в exec некому)
     "auto": ["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
              "-c", "sandbox_workspace_write.network_access=true"],
 }
-ACCESS_NOTE = {  # i18n: model
+ACCESS_NOTE = {
     "full": "[Session access mode: full — no sandbox.]",
     "ask": "[Session access mode: sandbox — edits only inside the project folder, network closed.]",
     "read": "[Session access mode: read-only — the sandbox won't allow changing files; read, search, explain and "
@@ -83,7 +58,7 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 class CodexSession(Session):
     steer = False
     agent_id = "codex"
-    has_effort = True                    # уровень размышлений — параметр хода (у Gemini CLI его нет)
+    has_effort = True
     access_notes = ACCESS_NOTE
 
     def __init__(self, bridge, row: dict):
@@ -91,7 +66,7 @@ class CodexSession(Session):
         self.proc: asyncio.subprocess.Process | None = None
         self.queue: list[tuple[str, list[str]]] = []
         self.started_at = 0.0
-        self.seen: set[str] = set()         # item.id, у которых уже есть событие tool (started пришёл раньше completed)
+        self.seen: set[str] = set()
         self.failed = False
         self.stderr_tail: list[str] = []
         self.last_error: str | None = None
@@ -99,14 +74,13 @@ class CodexSession(Session):
         self.closing = False
 
     @property
-    def client(self):                    # «живой процесс» для карточки и sweep: у Codex — идущий ход
+    def client(self):
         return self.proc
 
     @client.setter
     def client(self, value):
         pass
 
-    # ── ход ──────────────────────────────────────────────────────────────────────────────────────────────────
 
     async def _submit(self, text: str, images: list[str]) -> None:
         self.closing = False
@@ -146,27 +120,25 @@ class CodexSession(Session):
             argv += ["-i", path]
         argv += ["--json", *ACCESS_ARGS[self.access], "--skip-git-repo-check"]
         if local_models.is_local(r["model"]):
-            # локальная модель — встроенный провайдер Codex (ollama / lmstudio, как codex --oss), без облачного входа
             argv += local_models.codex_args(r["model"])[0]
         elif r["model"] and r["model"] != "default":
             argv += ["-m", r["model"]]
         if r["effort"] and not local_models.is_local(r["model"]):
             argv += ["-c", f'model_reasoning_effort="{r["effort"]}"']
-        if sessions.LOCAL_BRIDGE:       # stdio MCP send_file: токен — из окружения, не в командной строке
+        if sessions.LOCAL_BRIDGE:
             env_keys = list(sessions.lozhka_mcp_env(self.id))
             argv += ["-c", f"mcp_servers.lozhka.command={json.dumps(sys.executable)}",
                      "-c", f"mcp_servers.lozhka.args={json.dumps([sessions.lozhka_mcp_script()])}",
                      "-c", f"mcp_servers.lozhka.env_vars={json.dumps(env_keys)}"]
-        if sessions.YUNE_MCP:          # MCP Yune по адресу сайта: ключ машины — из окружения, не в командной строке
+        if sessions.YUNE_MCP:
             argv += ["-c", f'mcp_servers.yune.url="{sessions.YUNE_MCP["url"]}"',
                      "-c", 'mcp_servers.yune.bearer_token_env_var="YUNE_MCP_TOKEN"',
-                     # id сессии — как у Claude Code и ACP: розетка «Проекты», файлы с машины, ключи (request_secret)
                      "-c", f'mcp_servers.yune.http_headers={{"X-Yune-Session"="{self.id}"}}']
         if r["claude_id"]:
             argv.append(r["claude_id"])
         else:
             argv += ["-C", r["cwd"]]
-        argv.append("-")                                  # текст хода — из stdin: без ограничений длины командной строки
+        argv.append("-")
         return argv
 
     async def _turn(self, text: str, images: list[str]) -> None:
@@ -177,7 +149,7 @@ class CodexSession(Session):
         extra_env: dict[str, str] = {}
         if sessions.YUNE_MCP:
             extra_env["YUNE_MCP_TOKEN"] = sessions.YUNE_MCP["token"]
-            from . import yune_plugin               # скиллы Yune в ~/.codex/skills (не чаще раза в 10 минут)
+            from . import yune_plugin
             await asyncio.to_thread(yune_plugin.sync_global, sessions.YUNE_MCP)
         if sessions.LOCAL_BRIDGE:
             extra_env.update(sessions.lozhka_mcp_env(self.id))
@@ -219,7 +191,6 @@ class CodexSession(Session):
                          "turns": 0, "error": not stopped})
 
     def _input(self, text: str, images: list[str]) -> str:
-        """Текст хода в stdin (картинки Codex берёт флагами -i)."""
         return text
 
     async def _stderr(self, proc) -> None:
@@ -230,7 +201,6 @@ class CodexSession(Session):
                 log.debug("[%s] codex: %s", self.id, line[:300])
 
     def _handle_codex(self, msg: dict) -> bool:
-        """Событие codex exec → события ленты. True — ход закончился (result записан)."""
         kind = msg.get("type")
         if kind == "thread.started":
             tid = msg.get("thread_id")
@@ -251,7 +221,7 @@ class CodexSession(Session):
             if used:
                 window = agents.codex_context_window()
                 percent = round(min(100.0, used * 100 / window), 1)
-                self.bridge.update(self.id, context=percent, ctx_tokens=used)   # токены — для окошка сессии после перезагрузки
+                self.bridge.update(self.id, context=percent, ctx_tokens=used)
                 self._live({"kind": "context", "percent": percent, "total": used, "max": window})
             return True
         if kind == "turn.failed":
@@ -265,8 +235,6 @@ class CodexSession(Session):
         return False
 
     def _codex_error(self, text: str) -> None:
-        """Ошибка Codex: лимит подписки («You've hit your usage limit») — событием limit, как у Claude; одно и то же
-        приходит и error, и turn.failed — в ленту один раз."""
         if "usage limit" in text.lower() or "rate limit" in text.lower():
             if not self.limit_seen_turn:
                 self.limit_seen_turn = True
@@ -310,7 +278,7 @@ class CodexSession(Session):
         elif typ == "web_search":
             self._tool_once(iid, "WebSearch", {"query": item.get("query") or ""})
         elif typ == "todo_list" and phase != "started":
-            self.seen.discard(iid)          # план меняется по ходу — каждый раз новой строкой с текущим списком
+            self.seen.discard(iid)
             self._tool_once(iid + f"-{time.monotonic():.3f}", "TodoWrite",
                             {"todos": [{"content": t.get("text") or "", "status": "completed" if t.get("completed")
                                         else "pending"} for t in item.get("items") or []]})
@@ -323,7 +291,6 @@ class CodexSession(Session):
         self.seen.add(tid)
         self._event({"kind": "tool", "tid": tid, "name": name, "input": _trim(inp)})
 
-    # ── управление ───────────────────────────────────────────────────────────────────────────────────────────
 
     async def stop(self) -> None:
         self.stopped = True
@@ -367,10 +334,9 @@ class CodexSession(Session):
         self._set_status("idle")
 
     async def _apply_access(self) -> None:
-        """Песочница — параметр запуска: новый режим — со следующего хода (идущий доделывает в прежнем)."""
+        pass
 
     async def configure(self, model: str | None, effort: str | None) -> None:
-        """Модель и уровень — параметры запуска: действуют со следующего хода."""
         changes = {}
         if model and model != self.row["model"]:
             if not agents.valid_model(self.agent_id, model):
@@ -382,7 +348,7 @@ class CodexSession(Session):
                 raise BridgeError("no such level")
             changes["effort"] = effort
         elif self.row["effort"] and "model" in changes and not agents.valid_effort(self.agent_id, target, self.row["effort"]):
-            changes["effort"] = ""          # у новой модели такого уровня нет — Codex возьмёт её собственный
+            changes["effort"] = ""
         if not changes:
             return
         self.bridge.update(self.id, **changes)

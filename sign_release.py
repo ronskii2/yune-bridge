@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Sign a Yune bridge release with the owner's offline key — SLH-DSA-SHAKE-256s (FIPS 205, hash-based, post-quantum).
-
-Plain Python 3.9+, nothing else to install. The secret key is never stored anywhere: it is derived from a long random
-password that lives in your Bitwarden vault (item "Yune bridge release key").
-
-Mac (or Linux) — everything through the Bitwarden CLI, you type only your Bitwarden master password:
-  python3 yune-sign.py setup             once: installs itself and the Bitwarden CLI into ~/.yune-signer, creates
-                                         the key password in your vault, prints the public key (copied to clipboard)
-  python3 ~/.yune-signer/yune-sign.py sign
-                                         find the newest unsigned release on GitHub, check it and sign it; the
-                                         signature goes to the site (only a valid signature is accepted there)
-  python3 ~/.yune-signer/yune-sign.py upload BUILD
-                                         the signature was saved but did not reach the site — send it again
-
-Phone (a-Shell) or any device without the CLI — paste the password from your password manager yourself:
-  python3 sign_release.py key            print the public key for a password
-  python3 sign.py sign                   (the same; asks you to paste the password)
-
-Anyone:
-  python3 sign_release.py verify BUILD   check the signature of a published release
-
-Keep your copy of this script and do not re-download it before each signing — a copy you already have cannot be
-swapped under you. Before asking for any password `sign` checks: the archive's content hash equals the manifest,
-the manifest names this build, and the release still trusts your key (a release that drops your key is a key
-rotation — you must confirm it explicitly).
-"""
 from __future__ import annotations
 
 import argparse
@@ -50,12 +24,12 @@ import urllib.request
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if "slhdsa" not in globals():                  # yune-sign.py (single file) carries slhdsa inside
+if "slhdsa" not in globals():
     try:
-        from claude_bridge import slhdsa       # repository checkout
+        from claude_bridge import slhdsa
     except ImportError:
         sys.path.insert(0, HERE)
-        import slhdsa                          # slhdsa.py next to this file (phone, standalone copy)
+        import slhdsa
 
 REPO = "ronskii2/yune-bridge"
 ASSET = "https://github.com/" + REPO + "/releases/download/{build}/{name}"
@@ -70,13 +44,10 @@ HOME = os.path.expanduser("~/.yune-signer")
 ITEM = "Yune bridge release key"
 ALPHABET = string.ascii_letters + string.digits + "!#$%&()*+,-./:;<=>?@[]^_{|}~"
 BW_API = "https://api.github.com/repos/bitwarden/clients/releases"
-BW_OLD_MAC = "cli-v2026.6.0"       # the last CLI on Node 22: newer builds need macOS 13.5+
+BW_OLD_MAC = "cli-v2026.6.0"
 
 
 def http(url: str, data: bytes | None = None, headers: dict | None = None) -> bytes:
-    """GET/POST with retries. A network hiccup (the site's CDN closing a connection without a response, a reset,
-    a timeout) is retried, then the system curl is tried; Python without trusted CA certificates (python.org
-    installer on a Mac) goes to curl at once. HTTPError (the server answered) is never retried."""
     h = {**UA, **(headers or {})}
     last: Exception | None = None
     for attempt in range(3):
@@ -91,7 +62,7 @@ def http(url: str, data: bytes | None = None, headers: dict | None = None) -> by
             if "CERTIFICATE" in str(e.reason).upper():
                 break
         except (ConnectionError, TimeoutError, http_client.HTTPException, OSError) as e:
-            last = e                                  # RemoteDisconnected, reset, read timeout…
+            last = e
         print(f"  network: {last} — retry {attempt + 1}/2" if attempt < 2 else f"  network: {last}", flush=True)
         if attempt < 2:
             time.sleep(3 * (attempt + 1))
@@ -109,8 +80,6 @@ def http(url: str, data: bytes | None = None, headers: dict | None = None) -> by
 def get(url: str, headers: dict | None = None) -> bytes:
     return http(url, headers=headers)
 
-
-# ── key from a password ─────────────────────────────────────────────────────────────────────────────────────────
 
 def strength(pw: str) -> float:
     pool = 0
@@ -130,8 +99,6 @@ def derive(pw: str) -> tuple[bytes, bytes]:
     return slhdsa.keygen(hashlib.shake_256(KEY_LABEL + pw.encode("utf-8")).digest(96))
 
 
-# ── Bitwarden CLI ───────────────────────────────────────────────────────────────────────────────────────────────
-
 def _mac_old() -> bool:
     ver = platform.mac_ver()[0]
     try:
@@ -142,7 +109,6 @@ def _mac_old() -> bool:
 
 
 def install_bw() -> str:
-    """Bitwarden CLI from its official GitHub release into ~/.yune-signer/bw; SHA-256 checked against GitHub."""
     if sys.platform == "darwin":
         plat = "macos-arm64" if platform.machine() == "arm64" else "macos"
         url = f"{BW_API}/tags/{BW_OLD_MAC}" if _mac_old() else f"{BW_API}/latest"
@@ -152,7 +118,7 @@ def install_bw() -> str:
     else:
         sys.exit("Install the Bitwarden CLI (bw) yourself, then run again.")
     rel = json.loads(get(url, {"Accept": "application/vnd.github+json"}))
-    if not rel.get("tag_name", "").startswith("cli-"):          # /latest may be a desktop/web release
+    if not rel.get("tag_name", "").startswith("cli-"):
         rels = json.loads(get(BW_API + "?per_page=50", {"Accept": "application/vnd.github+json"}))
         rel = next(r for r in rels if r["tag_name"].startswith("cli-") and not r.get("prerelease"))
     ver = rel["tag_name"][len("cli-v"):]
@@ -191,7 +157,6 @@ def bw(cli: str, *args: str, session: str = "", stdin: str | None = None, env: d
 
 
 def bw_unlock(cli: str) -> str:
-    """Session key; asks only the master password (and, the very first time, logs in: email + two-step code)."""
     try:
         state = json.loads(bw(cli, "status")).get("status")
     except (RuntimeError, ValueError) as e:
@@ -206,12 +171,11 @@ def bw_unlock(cli: str) -> str:
             sys.exit("Bitwarden login failed")
     pw = getpass.getpass("Bitwarden master password: ")
     try:
-        # through a pipe (stdin): not in the environment, not in `ps`, never on disk
         return bw(cli, "unlock", "--passwordfile", "/dev/stdin", "--raw", stdin=pw + "\n")
     except RuntimeError as e:
         if "password" in str(e).lower() and "invalid" in str(e).lower():
             sys.exit("Wrong Bitwarden master password.")
-        try:                                    # a CLI that cannot read the pipe — the documented env variable
+        try:
             return bw(cli, "unlock", "--passwordenv", "YUNE_SIGNER_BW", "--raw", env={"YUNE_SIGNER_BW": pw})
         except RuntimeError as e2:
             sys.exit(f"Bitwarden unlock failed: {e2}")
@@ -259,10 +223,7 @@ def bw_password(create: bool) -> str:
             pass
 
 
-# ── release ─────────────────────────────────────────────────────────────────────────────────────────────────────
-
 def content_hash(zip_bytes: bytes) -> tuple[str, str, dict]:
-    """(build, full content hash, files) — the same algorithm as claude_bridge.update.content_of."""
     files = {}
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
         for info in z.infolist():
@@ -323,7 +284,6 @@ def cmd_key(_args) -> None:
 
 
 def unsigned_release() -> str | None:
-    """The newest published release that has an archive and a manifest but no signature yet."""
     rels = json.loads(get(f"https://api.github.com/repos/{REPO}/releases?per_page=10",
                           {"Accept": "application/vnd.github+json"}))
     for r in rels:
@@ -378,7 +338,6 @@ def cmd_sign(args) -> None:
 
 
 def upload(site: str, build: str, text: bytes, sig: bytes, sig_path: str) -> None:
-    """Send a signature to the site; a failure keeps the saved file and says how to resend it — no re-signing."""
     body = json.dumps({"manifest": text.decode(), "sig": base64.b64encode(sig).decode()}).encode()
     try:
         print("site:", http(site.rstrip("/") + "/connect/bridge-signature", body,
@@ -393,7 +352,6 @@ def upload(site: str, build: str, text: bytes, sig: bytes, sig_path: str) -> Non
 
 
 def cmd_upload(args) -> None:
-    """Resend a saved signature: release.txt from GitHub + the .sig file; checked by the site (and here, by key)."""
     path = args.sig or os.path.join(os.getcwd(), f"release-{args.build}.sig")
     with open(path, "rb") as f:
         sig = f.read()

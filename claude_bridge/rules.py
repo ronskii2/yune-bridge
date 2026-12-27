@@ -1,20 +1,3 @@
-"""Права агента в сессии Claude Code: какие файлы читать и писать, какие команды выполнять сам, с вопросом или никогда.
-
-Права задаёт и хранит сайт (агент Yune — «Агенты» → «Права»), мост получает их при создании сессии (POST /sessions,
-поле rules) и проверяет каждый вызов инструмента в хуке PreToolUse (sessions.Session._pre_tool): права не в файлах
-проекта — агент не может расширить их себе сам.
-
-  {"files": {"read": ["**"], "write": ["reports/**"], "deny": [".env", "**/*.key", "~/.ssh/**"]},
-   "commands": {"default": "self | ask | no", "rules": [{"match": "git push", "mode": "ask"}, ...]}}
-
-files — шаблоны путей (fnmatch; «**» — всё): без «/» в начале и без «~» — от корня проекта, иначе абсолютные. Путь вне
-read — нельзя читать, вне write — нельзя писать; deny — нельзя ничего, сильнее остального.
-commands — команды Bash: правило подходит, если команда (каждая часть через &&, ||, ;, |) начинается с match; из частей
-берётся самое строгое; не подошло ни одно — default. Команда, где назван закрытый путь (.env), — нельзя.
-Инструменты MCP: чтение — можно, остальное — как default команд.
-
-decide(rules, tool, input, cwd) → ("allow" | "ask" | "deny", причина для агента).
-"""
 from __future__ import annotations
 
 import fnmatch
@@ -34,7 +17,6 @@ REDIRECT = re.compile(r"(?:\d?>>?|\btee(?:\s+-a)?)\s*([^\s;&|<>]+)")
 
 
 def clean(raw) -> dict | None:
-    """Права с сайта → проверенный вид (лишнее и кривое отбрасываем). None — прав нет (обычная сессия)."""
     if not isinstance(raw, dict):
         return None
 
@@ -64,8 +46,6 @@ def _under(path: str, base: str) -> bool:
 
 
 def _match(path: str, patterns: list[str], cwd: str) -> bool:
-    """Путь (абсолютный) подходит под шаблон: «dir/**» — папка целиком, «*.key» — по имени где угодно в проекте,
-    «**/x» — x в любой папке, «/abs» и «~/…» — от корня машины."""
     root = os.path.normpath(cwd)
     rel = os.path.relpath(path, root).replace(os.sep, "/") if _under(path, root) else None
     for p in patterns:
@@ -109,12 +89,10 @@ def _command_mode(rules: dict, command: str, cwd: str) -> tuple[str, str]:
                 mode, rule, best = r["mode"], m, len(m)
         if STRICT[mode] > STRICT[worst]:
             worst, why = mode, rule or "default"
-    # запись перенаправлением и tee — как запись файла: только в write
     for target in REDIRECT.findall(command):
         verdict, _ = _file(rules, _abs(target.strip("'\""), cwd), cwd, True)
         if verdict == "deny" and target not in ("/dev/null", "&1", "&2"):
             return "no", f"writing to {target}"
-    # закрытые пути, названные в команде (cat .env) — нельзя
     try:
         tokens = shlex.split(command, posix=True)
     except ValueError:
@@ -146,8 +124,7 @@ def decide(rules: dict, tool: str, inp: dict, cwd: str, reads: bool) -> tuple[st
     return ("ask", "") if mode == "ask" else ("allow", "")
 
 
-def summary(rules: dict) -> str:  # i18n: model
-    """Права одной строкой для агента — в первое сообщение сессии."""
+def summary(rules: dict) -> str:
     f, c = rules["files"], rules["commands"]
     mode = {"self": "on its own", "ask": "with the owner's confirmation", "no": "not allowed"}
     parts = [f"read: {', '.join(f['read'])}", f"write: {', '.join(f['write']) or 'nowhere'}"]

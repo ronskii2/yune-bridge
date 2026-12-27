@@ -1,9 +1,3 @@
-"""Минимальный stdio MCP-сервер моста:
-  1. Без флагов — отдаёт ACP-агентам и Codex инструмент send_file (проксирует в локальный HTTP моста
-     POST /sessions/{id}/sendfile по TCP или unix-сокету).
-  2. С флагом --proxy — stdio-прокси к удалённому HTTP MCP (Yune /mcp) для ACP-агентов без поддержки
-     http MCP (например Antigravity). Только stdlib, параллельные вызовы через ThreadPoolExecutor.
-"""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -121,7 +115,6 @@ def _post_sendfile(path: str, caption: str, board: dict | None = None) -> tuple[
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    """HTTPS-соединение на заданный IP (config resolve) с проверкой сертификата по имени хоста (SNI)."""
 
     def __init__(self, host: str, port: int | None, ip: str, timeout: float = PROXY_TIMEOUT):
         super().__init__(host, port=port, timeout=timeout, context=ssl.create_default_context())
@@ -185,7 +178,6 @@ def _post_mcp(msg: dict) -> dict | None:
         reply = json.loads(raw)
     except ValueError:
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32700, "message": "Invalid JSON from MCP server"}}
-    # Клиенты MCP часто запрашивают resources/list и prompts/list на старте — пустой список лучше ошибки -32601
     method = msg.get("method")
     if isinstance(reply, dict) and isinstance(reply.get("error"), dict) and reply["error"].get("code") == -32601 and method in _EMPTY_LISTS:
         return {"jsonrpc": "2.0", "id": mid, "result": _EMPTY_LISTS[method]}
@@ -205,7 +197,7 @@ def _handle(msg: dict) -> dict | None:
     if not method:
         return None
     if mid is None:
-        return None  # уведомление — ответа не ждёт
+        return None
 
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
     if method == "initialize":

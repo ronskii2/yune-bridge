@@ -1,12 +1,3 @@
-"""
-Plugin «yune» for Claude Code sessions: Yune skills appear in Claude Code as `yune:<name>` and Claude picks them by
-description, like its own skills. The plugin is built at session start from the site catalog (MCP method
-`yune/skills`, the same key and session headers as the Yune MCP server) and holds only the name, the description and
-one line — the text itself is read with the MCP tool `skill`, so every skill has one copy (on the site) and each read is
-logged there. Project skills (`p2:name`) become `yune:p2-name`.
-
-No catalog (site offline, old site) — no plugin; the `skill` tool still works.
-"""
 from __future__ import annotations
 
 import http.client
@@ -69,17 +60,16 @@ def _dir_name(name: str) -> str | None:
 
 
 def _yaml_str(text: str) -> str:
-    return json.dumps(" ".join(str(text).split()), ensure_ascii=False)     # JSON string is valid YAML
+    return json.dumps(" ".join(str(text).split()), ensure_ascii=False)
 
 
 def build(cfg: dict | None, session_id: str, root: str) -> str | None:
-    """Write the plugin for this session to <root>/<session_id>/ and return its path (None — no catalog)."""
     if not cfg or not cfg.get("url"):
         return None
     skills = catalog(cfg, session_id)
     if not skills:
         return None
-    try:                                           # заодно — общий каталог для Codex и Antigravity
+    try:
         sync_global(cfg, [x for x in skills if not PROJECT_RE.match(str(x.get("name")))])
     except OSError as e:
         log.info("yune global skills: %s", e)
@@ -101,11 +91,6 @@ def build(cfg: dict | None, session_id: str, root: str) -> str | None:
     return path
 
 
-# ── global skills for every agent on this machine ─────────────────────────────────────────────────────────────────
-# Codex and Antigravity load plugins only from marketplaces, but both read the user's skills folders. The bridge keeps
-# stubs of the Yune catalog there (name, description, «text — skill»), refreshed on connect and on every session start;
-# only for agents installed here (their folder exists). Ours are marked with MARK and replaced as a whole — the user's
-# own skills are never touched.
 MARK = ".yune-bridge"
 GLOBAL_DIRS = ("~/.codex/skills", "~/.gemini/config/skills", "~/.gemini/skills")
 SYNC_EVERY_SEC = 600
@@ -119,34 +104,33 @@ def _stub(s: dict, folder: str) -> str:
 
 
 def sync_global(cfg: dict | None, skills: list[dict] | None = None) -> int:
-    """Stubs `yune-<name>` in the skills folders of installed agents; returns how many folders were refreshed."""
     if not cfg or not cfg.get("url"):
         return 0
     global _synced_at
     if skills is None:
         if time.monotonic() - _synced_at < SYNC_EVERY_SEC:
-            return 0                               # недавно обновляли — не дёргаем сайт на каждый ход
+            return 0
         skills = [s for s in catalog(cfg, "") if not PROJECT_RE.match(str(s.get("name")))]
     if not skills:
-        return 0                                   # site offline — keep what is there
+        return 0
     done = 0
     for base in GLOBAL_DIRS:
         root = os.path.expanduser(base)
         if not os.path.isdir(os.path.dirname(root)):
-            continue                               # agent is not installed on this machine
+            continue
         os.makedirs(root, exist_ok=True)
         want = {}
         for s in skills:
             folder = _dir_name(str(s["name"]))
             if folder:
                 want["yune-" + folder] = s
-        for name in os.listdir(root):              # our stubs that left the catalog
+        for name in os.listdir(root):
             if name.startswith("yune-") and name not in want and os.path.exists(os.path.join(root, name, MARK)):
                 shutil.rmtree(os.path.join(root, name), ignore_errors=True)
         for folder, s in want.items():
             path = os.path.join(root, folder)
             if os.path.isdir(path) and not os.path.exists(os.path.join(path, MARK)):
-                continue                           # the user's own folder with that name
+                continue
             os.makedirs(path, exist_ok=True)
             with open(os.path.join(path, "SKILL.md"), "w", encoding="utf-8") as f:
                 f.write(_stub(s, folder))

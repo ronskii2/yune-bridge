@@ -1,12 +1,3 @@
-"""Откат (rewind) сессии Claude Code до выбранного сообщения или вопроса (AskUserQuestion).
-
-Claude Code пишет транскрипт каждой сессии в ~/.claude/projects/<папка>/<claude_id>.jsonl. Здесь форкаем транскрипт
-в новый session_id (с перевыпуском UUID и сохранением цепочки parentUuid — тем же алгоритмом, что
-claude_agent_sdk.fork_session, но без привязки к версии SDK на машине):
-  - fork_before_user   — обрезка строго до выбранного сообщения пользователя (для переделки с этого места);
-  - fork_for_question  — обрезка по AskUserQuestion (tool_use_id = rid) с подменой ответа прямо в tool_result
-                         нового транскрипта, чтобы старый случайный клик полностью исчез из контекста Claude.
-"""
 from __future__ import annotations
 
 import copy
@@ -76,8 +67,6 @@ def _norm(text: str) -> str:
 
 
 def _safe_cutoff_before(transcript: list[dict[str, Any]], idx: int) -> int:
-    """Последняя годная запись строго до idx: пропускаем progress и незакрытые tool_use."""
-    # Собираем все закрытые tool_use_id строго до idx
     answered_tools: set[str] = set()
     for e in transcript[:idx]:
         content = (e.get("message") or {}).get("content")
@@ -91,7 +80,6 @@ def _safe_cutoff_before(transcript: list[dict[str, Any]], idx: int) -> int:
         if e.get("type") == "progress":
             j -= 1
             continue
-        # Не оставляем незакрытый tool_use (и thinking того же message.id перед ним)
         content = (e.get("message") or {}).get("content")
         if e.get("type") == "assistant" and isinstance(content, list):
             dangling = any(
@@ -191,7 +179,6 @@ def fork_before_user(
     target_uuid: str | None = None,
     title: str | None = None,
 ) -> str | None:
-    """Форкнуть сессию строго до сообщения пользователя. None — это первое сообщение (нужна чистая сессия)."""
     if user_index <= 0 and not target_uuid:
         return None
     path = outside.path_of(claude_id)
@@ -216,7 +203,6 @@ def fork_before_user(
             if not needle or needle in cand_txt or cand_txt.startswith(needle[:40]):
                 target_idx = cand_idx
         if target_idx is None and needle:
-            # Сдвиг из-за системных/свёрнутых сообщений — ищем ближайшего совпавшего по тексту
             matches = [i for i, txt in humans if needle in txt or txt.startswith(needle[:40])]
             if matches:
                 want = humans[min(user_index, len(humans) - 1)][0] if humans else 0
@@ -234,7 +220,6 @@ def fork_before_user(
 
 
 def format_ask_result(answers: dict[str, str]) -> str:
-    """Формат tool_result AskUserQuestion, который ожидает Claude Code."""
     pairs = ", ".join(f'"{q}"="{a}"' for q, a in answers.items())
     return f"Your questions have been answered: {pairs}. You can now continue with these answers in mind."
 
@@ -245,12 +230,6 @@ def fork_for_question(
     answers: dict[str, str],
     title: str | None = None,
 ) -> tuple[str | None, str]:
-    """Форкнуть сессию на вопросе AskUserQuestion (tool_use_id = rid) с новыми ответами.
-
-    Возвращает (new_claude_id, mode):
-      mode == "answered" — tool_result найден и перезаписан новым ответом, старый ответ полностью удалён из контекста;
-      mode == "prompt"   — вопрос был без tool_result (прерванный/устаревший), обрезано до вопроса, ответ шлём репликой.
-    """
     path = outside.path_of(claude_id)
     if not path:
         raise FileNotFoundError("session history not found")
@@ -276,7 +255,6 @@ def fork_for_question(
                     break
 
     if res_idx is not None:
-        # Если в том же сообщении ассистента были соседние tool_use — включаем их tool_result, чтобы не было висячих вызовов
         cutoff = res_idx
         ask_mid = (transcript[ask_idx].get("message") or {}).get("id") if ask_idx is not None else None
         if ask_mid:
@@ -311,7 +289,6 @@ def fork_for_question(
         return _write_fork(path, claude_id, sliced, replacements, title=title), "answered"
 
     if ask_idx is not None:
-        # Вопрос не был закрыт tool_result — откатываемся строго до всего сообщения ассистента с этим вопросом
         mid = (transcript[ask_idx].get("message") or {}).get("id")
         start = ask_idx
         while start > 0 and mid and (transcript[start - 1].get("message") or {}).get("id") == mid:

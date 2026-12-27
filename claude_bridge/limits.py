@@ -1,15 +1,3 @@
-"""Лимиты подписки агента на этой машине — значок в строке сессии на сайте (владелец 17.11.2026): сколько израсходовано
-окна на 5 часов и недельного и когда сброс, как /usage у Claude Code и /status у Codex.
-
-Claude Code: GET api.anthropic.com/api/oauth/usage тем же ключом входа, что у `claude` (Linux — ~/.claude/.credentials.json,
-Mac — связка ключей «Claude Code-credentials»): окна five_hour, seven_day, seven_day_opus, seven_day_sonnet — utilization
-(проценты) и resets_at. Ключ не обновляем сами: истёк — Claude Code обновит его в следующей сессии.
-Codex: GET chatgpt.com/backend-api/wham/usage ключом из ~/.codex/auth.json; файла нет (ключ в связке ключей) или запрос
-не прошёл — последние rate_limits из журнала сессий Codex (~/.codex/sessions/**/*.jsonl, событие token_count).
-
-Ответ: {agent, windows: [{type, used (0–100), resets_at (unix), span (сек)}], plan, at, error?}; error — not_logged_in |
-expired | unavailable. Ключи наружу не уходят. Кэш — CACHE_SEC.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -38,7 +26,7 @@ async def get(agent: str, fresh: bool = False) -> dict:
         return hit[1]
     try:
         out = await (_claude() if agent == "claude" else _codex())
-    except Exception:                       # сеть, формат ответа — значок покажет «нет данных», мост живёт дальше
+    except Exception:
         out = {"windows": [], "error": "unavailable"}
     out = {"agent": agent, "at": time.time(), "plan": "", **out}
     _cache[agent] = (time.time(), out)
@@ -55,8 +43,6 @@ def _ts(value) -> float | None:
     except ValueError:
         return None
 
-
-# ── Claude Code ──────────────────────────────────────────────────────────────
 
 async def _claude_creds() -> dict | None:
     path = os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
@@ -95,7 +81,6 @@ async def _claude() -> dict:
         w = data.get(kind)
         if isinstance(w, dict) and w.get("utilization") is not None:
             windows.append({"type": kind, "used": float(w["utilization"]), "resets_at": _ts(w.get("resets_at")), "span": span})
-    # недельные лимиты отдельной модели (Fable и т. п.) — в списке limits: kind weekly_scoped, имя — scope.model
     for w in data.get("limits") or []:
         if not isinstance(w, dict) or w.get("kind") != "weekly_scoped" or w.get("percent") is None:
             continue
@@ -107,8 +92,6 @@ async def _claude() -> dict:
     return {"windows": windows, "plan": plan}
 
 
-# ── Codex ────────────────────────────────────────────────────────────────────
-
 def _codex_kind(span: float | None) -> str:
     if span and span <= 6 * 3600:
         return "five_hour"
@@ -116,8 +99,6 @@ def _codex_kind(span: float | None) -> str:
 
 
 def _codex_window(w: dict, now: float) -> dict | None:
-    """Окно Codex из ответа wham/usage (used_percent, limit_window_seconds, reset_at | reset_after_seconds) или из
-    журнала (used_percent, window_minutes, resets_at | resets_in_seconds)."""
     if not isinstance(w, dict) or w.get("used_percent") is None:
         return None
     span = w.get("limit_window_seconds") or ((w.get("window_minutes") or 0) * 60) or None
@@ -156,7 +137,6 @@ async def _codex() -> dict:
 
 
 def _codex_from_log() -> dict | None:
-    """Последние rate_limits из журналов сессий Codex (свежие файлы — с конца)."""
     files = sorted(glob.glob(os.path.join(agents.CODEX_HOME, "sessions", "**", "*.jsonl"), recursive=True),
                    key=lambda p: os.path.getmtime(p), reverse=True)[:20]
     for path in files:

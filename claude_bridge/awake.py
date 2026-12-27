@@ -1,11 +1,3 @@
-"""Мост на ПК не даёт машине уснуть, пока сессия работает (владелец 18.11.2026: уснул ноутбук — Claude Code с телефона
-встал). Работает и ждёт ответа — держим; ждёт ответа дольше WAIT_HOLD_SEC — отпускаем (батарея). Всё стихло — машина
-засыпает как обычно.
-
-Mac — `caffeinate -i -w <pid моста>` (умрёт вместе с мостом); Linux — `systemd-inhibit` над циклом, который ждёт
-процесс моста; Windows — SetThreadExecutionState у потока цикла asyncio. Ноутбук с закрытой крышкой без внешнего
-экрана всё равно уснёт — это делает железо, не система. Выключить — "keep_awake": false в ~/.yune-bridge/config.json.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -65,8 +57,7 @@ class Awake:
 
 
 async def watch(bridge) -> None:
-    """Следит за статусами сессий моста (Bridge.publish → {"kind": "status"}) и держит машину бодрой, пока нужно."""
-    awake, states = Awake(), {}            # сессия → (статус, с какого времени)
+    awake, states = Awake(), {}
     queue = bridge.subscribe()
 
     def need() -> bool:

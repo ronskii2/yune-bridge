@@ -1,14 +1,3 @@
-"""Клиент ACP (Agent Client Protocol, agentclientprotocol.com): JSON-RPC 2.0 построчно через stdin/stdout процесса агента.
-
-Так говорят Antigravity CLI (`agy acp`), Gemini CLI (`gemini --acp`), OpenCode (`opencode acp`), Cursor (`cursor-agent acp`), GitHub Copilot
-(`copilot --acp`), Qwen Code (`qwen --acp`), Grok (`grok agent stdio`), Kiro (`kiro-cli acp`), goose (`goose acp`) —
-один клиент на всех (agents.ACP — команды, acp_session.py — сессия моста). Подсмотрено у T3 Code (provider-acp, 20.11.2026).
-
-Мы — клиент: initialize (protocolVersion 1, без fs и terminal — агент сам читает файлы и запускает команды),
-session/new | session/load, session/prompt (ответ — stopReason, когда ход кончился), session/cancel (уведомление).
-Агент шлёт уведомления session/update (текст, инструменты, план, расход) и просит session/request_permission — ответ
-решает мост по режиму доступа сессии (acp_session). Другие просьбы агента (fs/*, terminal/*) — «нет такого метода».
-"""
 from __future__ import annotations
 
 import asyncio
@@ -32,8 +21,6 @@ class AcpError(Exception):
 
 
 class AcpProc:
-    """Процесс агента и JSON-RPC поверх него. on_notify(method, params) — уведомления агента; on_request(method, params)
-    → результат (dict) или AcpError — его просьбы к нам. Строки не-JSON в stdout (журнал агента) пропускаем."""
 
     def __init__(self, argv: list[str], cwd: str, env: dict | None,
                  on_notify: Callable[[str, dict], None],
@@ -149,7 +136,6 @@ class AcpProc:
 
 def initialize_params() -> dict:
     return {"protocolVersion": PROTOCOL, "clientInfo": CLIENT_INFO,
-            # elicitation.form — вопросы и формы агента (elicitation/create) карточкой, как AskUserQuestion (acp_session)
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False,
                                    "elicitation": {"form": {}}}}
 
@@ -182,12 +168,6 @@ def _option_values(opt: dict | None) -> list[str]:
 
 
 def models_of(result: dict) -> tuple[list[dict], str, str]:
-    """Модели и уровни размышлений из ответа session/new | session/load → ([{id, name, efforts}], модель, уровень).
-
-    Если агент отдаёт configOptions с category "model" (как agy acp — отдельно модель и thought_level), берём
-    базовые модели оттуда, а доступные уровни каждой модели сверяем с models.availableModels (`<model>-<level>`),
-    чтобы модель и мышление выбирались раздельно и у моделей без мышления уровней не было.
-    Иначе — ACP v1 `models {availableModels, currentModelId}` без отдельных уровней."""
     m_opt = _config_option(result, "model")
     m_entries = [v for v in (m_opt.get("options") or []) if isinstance(v, dict) and (v.get("value") or v.get("id"))] if m_opt else []
     if m_entries:
@@ -205,7 +185,6 @@ def models_of(result: dict) -> tuple[list[dict], str, str]:
             if m_efforts and avail_ids:
                 matched_any = True
             out.append({"id": vid, "name": str(v.get("name") or vid), "efforts": m_efforts})
-        # availableModels есть, но без суффиксов уровня — применяем общие уровни из thought_level ко всем моделям
         if avail_ids and not matched_any and t_levels:
             for item in out:
                 item["efforts"] = list(t_levels)
@@ -221,7 +200,6 @@ def models_of(result: dict) -> tuple[list[dict], str, str]:
 
 
 def model_option_id(result: dict) -> str | None:
-    """id настройки модели в configOptions (для session/set_config_option), когда models_of() брал модели оттуда."""
     opt = _config_option(result, "model")
     if opt and opt.get("id") and _option_values(opt):
         return str(opt["id"])
@@ -229,13 +207,11 @@ def model_option_id(result: dict) -> str | None:
 
 
 def effort_option_id(result: dict) -> str | None:
-    """id настройки уровня размышлений в configOptions (category thought_level), если агент его отдаёт."""
     opt = _config_option(result, "thought_level")
     return str(opt["id"]) if opt and opt.get("id") else None
 
 
 def split_legacy_model(model: str, found: list[dict]) -> tuple[str, str] | None:
-    """Старый сохранённый ID с приклеенным уровнем (`gemini-4-neon-high`) → (`gemini-4-neon`, `high`), если в списке есть такая база."""
     if not model or any(m["id"] == model for m in found):
         return None
     for m in found:

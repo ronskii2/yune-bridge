@@ -1,32 +1,3 @@
-"""Мост на ПК владельца (Mac, Windows, Linux) — «Подключения» Yune.
-
-Сайт на своей машине ходит к мосту по unix-сокету (server.py). До ПК так не дотянуться — поэтому мост на ПК сам открывает исходящее
-соединение к Yune (WebSocket /api/connections/link) и держит его; сайт шлёт по нему те же запросы, что серверу по
-сокету, мост отвечает и отдаёт свои события. Внутри — тот же мост: HTTP-приложение server.make_app на 127.0.0.1
-со случайным портом и токеном, туннель только пересылает.
-
-  python -m claude_bridge.remote pair https://yune.jp [--name "MacBook"]   привязать: код → подтвердить в «Подключениях»
-  python -m claude_bridge.remote run                                      работать (переподключается сам)
-
-Настройки и ключ машины — ~/.yune-bridge/config.json (права 600): site, machine_id, token, name, roots (папки, где
-искать git-проекты; по умолчанию ~/code, ~/projects, ~/Documents, ~), folders (отдельные папки без git), resolve —
-адрес, по которому ходить к сайту вместо DNS (как curl --resolve): мост на том же сервере, что и сайт, ставит
-"127.0.0.1" и идёт к веб-серверу напрямую, без круга через CDN; сертификат проверяется по имени сайта, как обычно;
-host_dir — папка местного расширения (extension.py), необязательно; keep_awake — не давать машине уснуть, пока идёт
-сессия (по умолчанию да). Сессии и файлы — там же (bridge.db, files/). Ключ машины сайт хранит хешем; «Отключить
-машину» на сайте его отзывает — мост получает 401 и останавливается. Самообновление и проверка сборки — update.py.
-
-Протокол (текстовые кадры JSON):
-  сайт → мост  {"t": "req", "id", "method", "path", "json"?, "b64"?}
-  мост → сайт  {"t": "res", "id", "status", "json"} | {"t": "res", "id", "status", "b64", "mime"}   (файл)
-               {"t": "ev", "ev": {...}}  — события моста, как /events у сервера
-               {"t": "hello", "machine": {...}, "version": 1, "build", "caps": ["update", "github"]}
-               {"t": "update", "state": "waiting" | "failed", "error"?}   ход самообновления (update.py)
-  сайт → мост  {"t": "update", "build", "source"?: "github"}  — сборка моста на сайте другая: обновиться, когда сессии
-               затихнут (github — взять релиз открытого репозитория с этим тегом и сверить хеш)
-  мост → сайт  {"t": "runtime", "state": preparing | waiting | failed | done, …}  — замена Python моста (runtime.py)
-  сайт → мост  {"t": "runtime"}  — попробовать замену снова сейчас
-"""
 from __future__ import annotations
 
 import argparse
@@ -50,7 +21,7 @@ log = logging.getLogger("claude_bridge")
 CONFIG_DIR = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
 CONFIG = os.path.join(CONFIG_DIR, "config.json")
 DEFAULT_ROOTS = ["~/code", "~/projects", "~/Projects", "~/Documents", "~/dev", "~"]
-HEADERS = {"X-Lozhka": "1"}             # сайт пускает POST только с этим заголовком (защита от CSRF)
+HEADERS = {"X-Lozhka": "1"}
 MAX_FRAME = 80 * 1024 * 1024
 
 
@@ -72,12 +43,8 @@ def save(cfg: dict) -> None:
     os.replace(tmp, CONFIG)
 
 
-# ── привязка ─────────────────────────────────────────────────────────────────────────────────────────────────
+PENDING = os.path.join(CONFIG_DIR, "pending.json")
 
-PENDING = os.path.join(CONFIG_DIR, "pending.json")      # код показан, ввода ждёт запущенный мост (pair --no-wait)
-
-# Что видит человек в терминале — на его языке: YUNE_LANG (ставит установщик: язык сайта, с которого он скачан), язык,
-# сохранённый при привязке (config.json «lang»), системная локаль; иначе английский
 TEXT = {
     "no_code": {"ja": "サイトからコードを取得できませんでした: {error}", "en": "The site did not give a code: {error}",
                 "ru": "Сайт не дал код: {error}"},
@@ -111,9 +78,6 @@ def say(key: str, **kw) -> str:
 
 
 async def pair(site: str, name: str, wait: bool = True) -> None:
-    """Код привязки. wait — ждать ввода здесь (ручная установка). Без ожидания (установщик) — код печатается, команда сразу
-    завершается, а ввода ждёт мост (run): агент на машине (Claude Code, Codex), запустивший установщик, видит вывод только
-    после конца команды и обрывает долгие команды — код до человека бы не дошёл."""
     from . import agents
     site = site.rstrip("/")
     info = {**agents.machine(), "name": name}
@@ -137,10 +101,9 @@ async def pair(site: str, name: str, wait: bool = True) -> None:
 
 
 async def await_pair(s: aiohttp.ClientSession, pending: dict) -> bool:
-    """Ждать, пока человек введёт код на сайте; ввёл — ключ машины в config.json. False — код истёк или отклонён."""
     while True:
         await asyncio.sleep(3)
-        try:          # сайт перезапускается или прокси вернул страницу ошибки — просто спросим ещё раз
+        try:
             async with s.post(f"{pending['site']}/api/connections/pair/poll",
                               json={"pair_id": pending["pair_id"], "secret": pending["secret"]}) as resp:
                 state = await resp.json(content_type=None)
@@ -159,7 +122,6 @@ async def await_pair(s: aiohttp.ClientSession, pending: dict) -> bool:
 
 
 async def finish_pending() -> bool:
-    """Мост запущен, а машина ещё не привязана: дождаться кода, показанного установщиком (pending.json)."""
     try:
         with open(PENDING, encoding="utf-8") as f:
             pending = json.load(f)
@@ -167,7 +129,7 @@ async def finish_pending() -> bool:
         return False
     async with aiohttp.ClientSession(headers=HEADERS) as s:
         ok = await await_pair(s, pending)
-    try:          # установщик могли запустить заново — тогда в файле уже новый код, его не трогаем
+    try:
         with open(PENDING, encoding="utf-8") as f:
             if json.load(f).get("pair_id") == pending["pair_id"]:
                 os.remove(PENDING)
@@ -176,10 +138,7 @@ async def finish_pending() -> bool:
     return ok
 
 
-# ── работа: локальный мост + туннель ─────────────────────────────────────────────────────────────────────────
-
 class Pinned(aiohttp.abc.AbstractResolver):
-    """Имя сайта → заданный адрес (config resolve), остальное — обычным DNS."""
     def __init__(self, host: str, ip: str):
         self.host, self.ip, self.dns = host, ip, aiohttp.ThreadedResolver()
 
@@ -202,7 +161,6 @@ def connector(cfg: dict):
 
 class Tunnel:
     def _keep_folders(self, folders: list[str]) -> None:
-        """Папка, выбранная на сайте, — в config.json: после перезапуска она снова в проектах."""
         self.cfg["folders"] = folders
         cfg = load()
         cfg["folders"] = folders
@@ -214,20 +172,19 @@ class Tunnel:
         projects.configure(cfg.get("roots") or DEFAULT_ROOTS, cfg.get("folders") or [], save=self._keep_folders)
         from . import server, sessions
         from .sessions import Bridge
-        # MCP Yune в сессиях этой машины — ключом машины (сайт сверяет его так же, как у WebSocket)
         sessions.YUNE_MCP = {"url": cfg["site"].rstrip("/") + "/mcp", "token": f"m.{cfg['machine_id']}.{cfg['token']}",
                              "resolve": cfg.get("resolve") or ""}
         self.cfg = cfg
         self.server = server
         self.bridge = Bridge(CONFIG_DIR)
         self.local_token = secrets.token_hex(24)
-        server.TOKEN = self.local_token       # локальный HTTP моста — только с этим токеном
+        server.TOKEN = self.local_token
         self.base = ""
         self.ws: aiohttp.ClientWebSocketResponse | None = None
         self.stop = asyncio.Event()
         self.updating: asyncio.Task | None = None
-        self.renew_now = asyncio.Event()      # «Повторить» с сайта — не ждать следующей попытки (runtime.py)
-        self.restart = False                  # обновились — main() перезапустит мост на месте (update.restart)
+        self.renew_now = asyncio.Event()
+        self.restart = False
 
     async def start_local(self) -> web.AppRunner:
         runner = web.AppRunner(self.server.make_app(self.bridge), handle_signals=False)
@@ -247,7 +204,7 @@ class Tunnel:
         runner = await self.start_local()
         sweeper = asyncio.create_task(self.bridge.sweep())
         recoverer = asyncio.create_task(self.bridge.recover_interrupted())
-        from . import awake          # пока сессия работает — машина не засыпает (выключить: "keep_awake": false)
+        from . import awake
         keeper = asyncio.create_task(awake.watch(self.bridge)) if self.cfg.get("keep_awake", True) else None
         renewer: asyncio.Task | None = None
         delay = 2
@@ -258,7 +215,6 @@ class Tunnel:
                 while not self.stop.is_set():
                     try:
                         async with aiohttp.ClientSession(connector=connector(self.cfg)) as s:
-                            # сжатие кадров (permessage-deflate): лента сессии — JSON с выводом команд, ужимается в 3–4 раза
                             async with s.ws_connect(url, headers=headers, heartbeat=25, max_msg_size=MAX_FRAME,
                                                     compress=15) as ws:
                                 self.ws = ws
@@ -269,7 +225,7 @@ class Tunnel:
                                                     "caps": [] if update.managed() else update.CAPS,
                                                     "runtime": runtime.info()})
                                 log.info("connected to %s", self.cfg["site"])
-                                from . import sessions as _s, yune_plugin   # скиллы Yune — всем агентам машины
+                                from . import sessions as _s, yune_plugin
                                 asyncio.create_task(asyncio.to_thread(yune_plugin.sync_global, _s.YUNE_MCP))
                                 if renewer is None:
                                     renewer = asyncio.create_task(self.keep_runtime())
@@ -313,8 +269,6 @@ class Tunnel:
             await runner.cleanup()
 
     async def self_update(self, build: str, source: str = "") -> None:
-        """Команда сайта: дождаться, пока сессии затихнут, поставить новую сборку и перезапуститься (update.py).
-        Источник закреплён на GitHub (update.pinned) — берём релиз оттуда, что бы ни сказал сайт."""
         from . import update
         try:
             if not build or build == update.BUILD or update.managed():
@@ -328,24 +282,24 @@ class Tunnel:
                 await update.wait_idle(self.bridge)
             log.info("updating bridge %s → %s (%s)", update.BUILD or "—", build, source or "site")
             timeout = aiohttp.ClientTimeout(total=120, sock_connect=20, sock_read=30)
-            if source == "github":                # к GitHub — без заголовков и адреса сайта
+            if source == "github":
                 async with aiohttp.ClientSession(timeout=timeout) as s:
                     files, release = await update.fetch(self.cfg["site"], s, build, "github")
             else:
                 async with aiohttp.ClientSession(connector=connector(self.cfg), headers=HEADERS, timeout=timeout) as s:
                     files, release = await update.fetch(self.cfg["site"], s, build, "site")
-            if update.busy(self.bridge):          # пока качали архив, мог начаться новый ход — не рвём его
+            if update.busy(self.bridge):
                 await self.send_status("waiting")
                 await update.wait_idle(self.bridge)
             await update.install(files)
-            update.remember(release)        # подписанный релиз: дальше — только номера не меньше (без отката)
+            update.remember(release)
             if source == "github":
                 update.pin("github")
             self.restart = True
             self.stop.set()
             if self.ws is not None:
                 await self.ws.close()
-        except Exception as e:  # noqa: BLE001 — старый мост цел и работает дальше; сайт покажет ошибку
+        except Exception as e:  # noqa: BLE001
             log.exception("bridge update")
             msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             await self.send_status("failed", msg[:300])
@@ -353,9 +307,6 @@ class Tunnel:
             self.updating = None
 
     async def keep_runtime(self) -> None:
-        """Python моста (runtime.py): после подключения рассказать сайту о замене и прибрать за ней; пора менять —
-        собрать новое окружение, пока мост работает, дождаться конца ходов и перезапуститься на нём. Не вышло — снова
-        через RETRY (раньше — по «Повторить» с сайта)."""
         from . import runtime, update
         report = runtime.take_report()
         if report and self.ws is not None:
@@ -371,7 +322,7 @@ class Tunnel:
                 await self.renew_status("preparing")
                 await runtime.prepare()
                 await self.renew_status("waiting")
-                while update.busy(self.bridge) or self.updating:     # идёт обновление кода — оно перезапустит само
+                while update.busy(self.bridge) or self.updating:
                     await asyncio.sleep(update.IDLE_CHECK_SEC)
                 log.info("bridge python is ready — restarting")
                 self.restart = True
@@ -379,7 +330,7 @@ class Tunnel:
                 if self.ws is not None:
                     await self.ws.close()
                 return
-            except Exception as e:  # noqa: BLE001 — прежнее окружение цело, мост работает дальше
+            except Exception as e:  # noqa: BLE001
                 log.exception("bridge python")
                 code = e.code if isinstance(e, runtime.RenewError) else "other"
                 detail = e.detail if isinstance(e, runtime.RenewError) else f"{type(e).__name__}: {e}"
@@ -418,7 +369,6 @@ class Tunnel:
             self.bridge.unsubscribe(queue)
 
     async def handle(self, local: aiohttp.ClientSession, ws, req: dict) -> None:
-        """Запрос сайта → локальный HTTP моста → ответ в туннель (JSON или файл base64)."""
         rid, method, path = req.get("id"), str(req.get("method") or "GET"), str(req.get("path") or "/")
         if not path.startswith("/") or path.startswith("/events"):
             await ws.send_json({"t": "res", "id": rid, "status": 400, "json": {"ok": False, "error": "bad path"}})
@@ -451,7 +401,7 @@ def main() -> None:
     pp = sub.add_parser("pair", help="connect this machine to Yune")
     pp.add_argument("site", help="Yune address, e.g. https://yune.jp")
     pp.add_argument("--name", default=platform.node() or say("computer"), help="machine name shown in Yune")
-    pp.add_argument("--no-wait", action="store_true")   # показать код и выйти; ввода ждёт мост (run) — так зовёт установщик
+    pp.add_argument("--no-wait", action="store_true")
     sub.add_parser("run", help="run (keeps the connection to Yune)")
     args = p.parse_args()
     if args.cmd == "pair":

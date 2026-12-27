@@ -1,11 +1,4 @@
 #!/bin/sh
-# Мост Yune на Mac или Linux одной командой (сайт отдаёт этот файл по /connect/install с подставленным адресом):
-#   curl -fsSL https://yune.jp/connect/install | sh
-# или прямо из открытого репозитория (последний релиз):
-#   curl -fsSL https://raw.githubusercontent.com/ronskii2/yune-bridge/main/install.sh | sh
-# Ставит мост в ~/.yune-bridge-app (со своим Python — на машине он не нужен), привязывает машину кодом (ввести в «Подключениях») и включает
-# автозапуск: launchd на Mac, systemd --user на Linux. Повторный запуск обновляет мост и не просит код заново.
-# Архив — релиз GitHub (тег = сборка) или с сайта; хеш содержимого сверяется со сборкой (python -m claude_bridge.update).
 set -e
 SITE="${YUNE_SITE:-__YUNE_SITE__}"
 case "$SITE" in __*__) SITE="https://yune.jp" ;; esac
@@ -44,8 +37,6 @@ msg() {
 }
 REPO="https://github.com/ronskii2/yune-bridge"
 APP="$HOME/.yune-bridge-app"
-# На Apple Silicon после переноса с Intel в PATH раньше /usr/bin может лежать x86_64-бинарь (/opt/local/bin/curl и т. п.):
-# zsh пропускает его при Bad CPU type, а /bin/sh падает. Ищем первый реально запускаемый python3 и curl.
 py_ok() { ( "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' ) >/dev/null 2>&1; }
 find_python() {
   if [ -n "${PYTHON:-}" ]; then
@@ -91,9 +82,6 @@ cd "$APP"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Свой Python моста: сборка с OpenSSL 3.5+ под процессор машины (python-build-standalone), sha256 — в этом файле.
-# Нет сборки под эту систему или не скачалась — Python машины, мост заменит его сам, когда сможет (runtime.py)
-# pins:begin (scripts/bridge/pins.py)
 PY_VERSION="3.13.18"
 PY_RELEASE="20261215"
 py_sha256() {
@@ -107,10 +95,8 @@ py_sha256() {
     armv7-unknown-linux-gnueabihf) echo 09432f6361955c30a31d7c2b0444f5c521f521721f1d4b78aa7de35729a6c392 ;;
   esac
 }
-# pins:end
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-# терминал под Rosetta видит Intel — спрашиваем сам процессор
 [ "$OS" = Darwin ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && ARCH=arm64
 case "$ARCH" in arm64) ARCH=aarch64 ;; amd64) ARCH=x86_64 ;; armv7l) ARCH=armv7 ;; esac
 case "$OS" in
@@ -162,7 +148,6 @@ import sys, urllib.request
 urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
 PY
 fi
-# хеш содержимого считает сам установщик (тот же алгоритм, что update.build_of) — не код из архива; не сошлось — стоп
 "$PY" - "$TMP/bridge.zip" "$TMP/x" "$BUILD" <<'PY'
 import hashlib, sys, zipfile
 zpath, dest = sys.argv[1], sys.argv[2]
@@ -187,8 +172,6 @@ mv "$TMP/x/claude_bridge" "$TMP/x/requirements.txt" .
 if [ "$SOURCE" = "github" ]; then          # дальше мост обновляется только релизами GitHub (update.pinned)
   mkdir -p "$HOME/.yune-bridge" && echo github > "$HOME/.yune-bridge/update-source"
 fi
-# Окружение годится, если запускается (перенос с Intel на Apple Silicon, удалённый Python после brew upgrade) и его OpenSSL —
-# 3.5+: иначе связь с Yune без постквантовой защиты. Новое собираем рядом и ставим на место готовым.
 venv_ok() { ( .venv/bin/python -c 'import ssl, sys; sys.exit(0 if sys.version_info >= (3, 11) and ssl.OPENSSL_VERSION_INFO[:2] >= (3, 5) else 1)' \
   && .venv/bin/python -m pip --version ) >/dev/null 2>&1; }
 ENV=.venv
@@ -197,8 +180,6 @@ if ! venv_ok; then
   rm -rf "$ENV"
   "$PY" -m venv "$ENV"
 fi
-# Пакеты — с PyPI без настроек pip человека: чужой индекс в pip.conf (pypi.ngc.nvidia.com и т. п.), который не открывается,
-# вешал установку на повторах. Не вышло — ещё раз по его настройкам (своё зеркало, прокси). Версии и хеши — в requirements.txt
 pipi() { "$ENV/bin/python" -m pip install -q --disable-pip-version-check --isolated --index-url https://pypi.org/simple --retries 2 --timeout 20 "$@" || "$ENV/bin/python" -m pip install -q --disable-pip-version-check "$@"; }
 pipi -r requirements.txt
 if [ "$ENV" != .venv ]; then
@@ -247,7 +228,6 @@ Environment=PATH=$PATH
 Environment=YUNE_LANG=$UI
 Restart=always
 RestartSec=10
-# OOM одного дочернего процесса агента (например, Playwright/Chromium или тестов) не должен валить весь мост и остальные сессии
 OOMPolicy=continue
 
 [Install]

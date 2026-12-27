@@ -1,27 +1,3 @@
-"""Агенты проектов машины: реестр из проекта, вызовы ИИ в коде и задачи по расписанию — для страницы «Агенты» Yune.
-
-Реестр — файл `.yune/agents.json` в корне проекта (живёт в git вместе с кодом):
-
-  {"version": 1,
-   "gateways": [{"name": "ai.py", "files": ["ai.py"], "calls": ["ai.complete(", "call_model("]}],
-   "agents": [{"id": "model-scout", "name": "Разведчик моделей", "purpose": "раз в неделю ищет новые модели",
-               "model": "service_models.SIMPLE", "files": ["model_scout.py"], "trigger": "timer|loop|user|event|manual",
-               "schedule": "пн 10:00", "timer": "model-scout.timer"}],
-   "ignore": [{"files": ["scripts/arena/*"], "reason": "бенчмарки, запускаются руками"}]}
-
-  files — пути от корня проекта, можно с * (fnmatch: * проходит и через «/»); gateways — свои обёртки проекта над
-  моделями: их вызовы (calls — подстроки) тоже ищем и тоже требуем записать в реестр.
-
-Скан — без модели и без сети: в файлах проекта (git ls-files, у папки без git — обход с пропуском зависимостей) ищем
-импорты SDK моделей, адреса API провайдеров (и свои шлюзы машины — расширение, AI_HTTP), вызовы обёрток проекта и зашитые id моделей. Вызов в файле,
-который назван у агента реестра, — «зарегистрирован», в файле из ignore — «не агент», остальное — «не зарегистрирован».
-Наружу уходят путь, строка и обрезанная строка кода, из которой вычищены похожие на ключи значения.
-
-Расписание машины — таймеры systemd (системные и пользователя), crontab пользователя и /etc/cron.d: имя, когда,
-прошлый запуск и команда без ключей (заголовки, KEY=…, длинные токены, query-строки вырезаны).
-
-  GET /registry?fresh=1  →  {ok, at, projects: [...], timers: [...], errors}
-"""
 from __future__ import annotations
 
 import asyncio
@@ -39,17 +15,15 @@ CACHE_SEC = 1800
 MANIFEST = os.path.join(".yune", "agents.json")
 MAX_FILES = 20000
 MAX_BYTES = 1_000_000
-MAX_CALLS = 300               # незарегистрированных на проект — дальше только счёт
+MAX_CALLS = 300
 SNIPPET = 160
 CODE_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rb", ".php", ".rs", ".java", ".kt", ".swift",
             ".sh", ".bash", ".cs", ".dart", ".ex", ".exs", ".lua", ".r", ".scala"}
 SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "env", "site-packages", "__pycache__", "dist", "build", ".next",
              ".nuxt", "vendor", "third_party", ".tox", ".mypy_cache", "coverage", ".cache", "target", "Pods"}
-# минифицированное, чужое и тесты (тест — не агент: модели в нём зашиты нарочно)
 SKIP_FILE = re.compile(r"(\.min\.(js|css)$|\.bundle\.js$|(^|/)vendor/|(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*\.py$"
                        r"|_test\.(py|go)$|\.(test|spec)\.[jt]sx?$|(^|/)conftest\.py$)")
 
-# импорты SDK: (провайдер, шаблон)
 SDK = [
     ("openai", r"^\s*(from\s+openai\b|import\s+openai\b)|require\(\s*['\"]openai['\"]|from\s+['\"]openai['\"]"),
     ("anthropic", r"^\s*(from\s+anthropic\b|import\s+anthropic\b)|['\"]@anthropic-ai/sdk['\"]"),
@@ -67,7 +41,6 @@ SDK = [
     ("xai", r"^\s*(from\s+xai_sdk\b|import\s+xai_sdk\b)"),
     ("go-openai", r"['\"]github\.com/sashabaranov/go-openai['\"]|['\"]github\.com/openai/openai-go"),
 ]
-# адреса API: (провайдер, шаблон)
 HTTP = [
     ("openai", r"api\.openai\.com"), ("anthropic", r"api\.anthropic\.com"),
     ("google", r"generativelanguage\.googleapis\.com|aiplatform\.googleapis\.com"),
@@ -79,15 +52,12 @@ HTTP = [
     ("fal", r"\bfal\.run\b|queue\.fal\.run"), ("ollama", r"(localhost|127\.0\.0\.1):11434"),
     ("azure-openai", r"\.openai\.azure\.com"), ("bedrock", r"bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com"),
 ]
-# зашитый id модели в строке кода
 MODEL = re.compile(r"""['"`](claude-(?:opus|sonnet|haiku|fable|3|instant)[\w.\-]*|gpt-[3-9][\w.\-]*|o[134](?:-mini|-pro)?"""
                    r"""|gemini-[0-9][\w.\-]*|grok-[0-9][\w.\-]*|deepseek-(?:chat|reasoner|v[0-9][\w.\-]*)|mistral-[a-z]+[\w.\-]*"""
                    r"""|llama-?[0-9][\w.\-]*|qwen[0-9][\w.\-]*|kimi-[\w.\-]+)['"`]""")
 SDK_RE = [(p, re.compile(rx)) for p, rx in SDK]
-# свои шлюзы моделей машины (расширение: AI_HTTP — [(имя, шаблон, подстрока для предфильтра)])
 _EXTRA = extension.attr("AI_HTTP") or ()
 HTTP_RE = [(p, re.compile(rx)) for p, rx in HTTP] + [(p, re.compile(rx)) for p, rx, _ in _EXTRA]
-# предфильтр — подстроки в нижнем регистре: файл и строка без них регулярками не разбираются (иначе скан — минута)
 KEYS = ("openai", "anthropic", "claude", "genai", "generativeai", "googleapis", "mistral", "cohere", "groq", "ollama",
         "litellm", "langchain", "replicate", "@ai-sdk", "'ai'", '"ai"', "xai", "x.ai", "openrouter", "deepseek",
         "together", "fireworks", "perplexity", "moonshot", "dashscope", "elevenlabs", "kie.ai", "fal.run", "11434",
@@ -98,12 +68,11 @@ def _maybe(text: str, extra: list[str]) -> bool:
     low = text.lower()
     return any(k in low for k in KEYS) or any(key in low for _, _, key in _EXTRA) or any(c in text for c in extra)
 
-# вычистить из строки кода и команды всё похожее на ключ
 SECRET_RE = [
     (re.compile(r"(sk-|sk_|pk_|rk_|xox[abp]-|ghp_|gho_|github_pat_|AIza|AKIA)[A-Za-z0-9_\-]{8,}"), r"\1…"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"), r"\1…"),
     (re.compile(r"(?i)((?:api[_-]?key|token|secret|password|passwd|auth)['\"]?\s*[:=]\s*['\"]?)[^\s'\",;]{6,}"), r"\1…"),
-    (re.compile(r"\b(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{32,}\b"), "…"),     # хеши, токены
+    (re.compile(r"\b(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{32,}\b"), "…"),
 ]
 CMD_HEADER = re.compile(r"""(?:-H|--header)\s+(?:"[^"]*"|'[^']*'|\S+)""")
 CMD_ENV = re.compile(r"\b([A-Z][A-Z0-9_]{2,})=(?:\"[^\"]*\"|'[^']*'|\S+)")
@@ -136,7 +105,7 @@ async def get(fresh: bool = False) -> dict:
         out = {"at": time.time(), "projects": [], "timers": [], "errors": errors}
         try:
             out["projects"] = await asyncio.to_thread(scan_all, errors)
-        except Exception as e:  # noqa: BLE001 — расписание отдаём и без скана
+        except Exception as e:  # noqa: BLE001
             errors.append(f"projects: {type(e).__name__}: {str(e)[:200]}")
         try:
             out["timers"] = await timers()
@@ -147,8 +116,6 @@ async def get(fresh: bool = False) -> dict:
         return out
 
 
-# ── реестр проекта ──────────────────────────────────────────────────────────────────────────────────────────────
-
 def _strs(v, limit: int = 40) -> list[str]:
     return [str(x)[:300] for x in v][:limit] if isinstance(v, list) else []
 
@@ -158,7 +125,6 @@ def _text(v, limit: int = 300) -> str:
 
 
 def manifest(root: str) -> dict:
-    """Реестр проекта: {found, error?, agents, gateways, ignore}. Кривые записи пропускаем, не роняя остальные."""
     path = os.path.join(root, MANIFEST)
     if not os.path.isfile(path):
         return {"found": False, "agents": [], "gateways": [], "ignore": []}
@@ -188,10 +154,7 @@ def _match(rel: str, globs: list[str]) -> bool:
     return any(rel == g or fnmatch.fnmatch(rel, g) for g in globs)
 
 
-# ── скан кода ───────────────────────────────────────────────────────────────────────────────────────────────────
-
 def _files(root: str) -> tuple[list[str], bool]:
-    """Файлы кода проекта (пути от корня) и «обрезано ли». git — ls-files (уважает .gitignore), иначе обход."""
     rels: list[str] = []
     if os.path.exists(os.path.join(root, ".git")):
         try:
@@ -214,7 +177,6 @@ def _files(root: str) -> tuple[list[str], bool]:
 
 
 def _scan_file(path: str, gateway_calls: list[str]) -> list[tuple[int, str, str, str]]:
-    """[(строка, вид, провайдер, текст)] — вид: sdk | http | gateway | model."""
     try:
         if os.path.getsize(path) > MAX_BYTES:
             return []
@@ -227,7 +189,7 @@ def _scan_file(path: str, gateway_calls: list[str]) -> list[tuple[int, str, str,
     lines = content.splitlines()
     hits = []
     for n, line in enumerate(lines, 1):
-        if len(line) > 2000 or not _maybe(line, gateway_calls):      # длинное — минифицированное и данные, не код
+        if len(line) > 2000 or not _maybe(line, gateway_calls):
             continue
         found = None
         for prov, rx in SDK_RE:
@@ -255,7 +217,6 @@ def _scan_file(path: str, gateway_calls: list[str]) -> list[tuple[int, str, str,
 
 
 def scan(root: str) -> dict:
-    """Один проект: реестр, вызовы ИИ по файлам и сверка с реестром."""
     man = manifest(root)
     files, cut = _files(root)
     gw_files = [g for gw in man["gateways"] for g in gw["files"]]
@@ -267,7 +228,7 @@ def scan(root: str) -> dict:
         hits = _scan_file(os.path.join(root, rel), gw_calls)
         if not hits:
             continue
-        if _match(rel, gw_files):           # сама обёртка проекта — её вызовы и есть «через шлюз»
+        if _match(rel, gw_files):
             gateways_hits += len(hits)
             continue
         agent = next((a for a in man["agents"] if _match(rel, a["files"])), None)
@@ -296,14 +257,12 @@ def scan_all(errors: list[str]) -> list[dict]:
         card = projects_mod._card(path)
         try:
             res = scan(path)
-        except Exception as e:  # noqa: BLE001 — один проект не должен прятать остальные
+        except Exception as e:  # noqa: BLE001
             errors.append(f"{card['name']}: {type(e).__name__}: {str(e)[:160]}")
             continue
         out.append({"id": path, "name": card["name"], "path": path, **res})
     return out
 
-
-# ── задачи по расписанию ────────────────────────────────────────────────────────────────────────────────────────
 
 async def _run(*cmd: str, timeout: int = 30) -> str:
     if not shutil.which(cmd[0]):
@@ -320,7 +279,6 @@ async def _run(*cmd: str, timeout: int = 30) -> str:
 
 
 def _blocks(text: str) -> list[dict]:
-    """Вывод `systemctl show a b …` — блоки «ключ=значение» через пустую строку."""
     out, cur = [], {}
     for line in text.splitlines():
         if not line.strip():
@@ -393,7 +351,7 @@ def _cron_lines(text: str, kind: str, system: bool) -> list[dict]:
             continue
         when, cmd = m.group(1), m.group(2)
         if system and not when.startswith("@"):
-            cmd = cmd.split(None, 1)[1] if len(cmd.split(None, 1)) > 1 else cmd     # /etc/cron.d: после времени — пользователь
+            cmd = cmd.split(None, 1)[1] if len(cmd.split(None, 1)) > 1 else cmd
         out.append({"kind": kind, "id": f"{kind}:{len(out)}", "name": "", "when": when, "last": None, "next": None,
                     "result": "", "status": None, "cwd": "", "command": redact_cmd(cmd)})
     return out
@@ -428,7 +386,6 @@ async def timers() -> list[dict]:
 
 
 def _link_timers(projects: list[dict], items: list[dict]) -> None:
-    """Таймер — к проекту, если команда или рабочая папка в его папке; к агенту — по полю timer реестра."""
     roots = sorted(((p["path"].rstrip("/") + "/", p) for p in projects), key=lambda x: -len(x[0]))
     for it in items:
         hay = f"{it.get('cwd') or ''}/ {it.get('command') or ''}"

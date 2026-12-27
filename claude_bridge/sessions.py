@@ -1,66 +1,3 @@
-"""Сессии Claude Code с сайта (Yune, «Подключения»): живой процесс `claude` на сессию через Claude Agent SDK.
-
-Процесс — тот же Claude Code, что в терминале (`~/.local/bin/claude`, вход по подписке, настройки и скиллы
-пользователя): по умолчанию (режим доступа full, bypassPermissions) Claude решает всё сам; «Разрешить?» — только в
-режиме ask (ниже). Наружу — ровная лента событий:
-
-  user        сообщение владельца                      text        реплика или ответ Claude (готовый блок)
-  tool        вызов тула: tid, name, input (обрезан)
-  tool_result итог тула: tid, error, text (обрезан)    question    AskUserQuestion: rid, questions
-  answer      ответ владельца на вопрос: rid, answers  secret      запрос ключа (тул расширения): rid, name, purpose, …
-  secret_done ключ записан / отказ: rid, ok, …         result      ход закончен: cost, ms, turns, error
-  note        служебное («контекст сжат», «остановлено»)  error   ошибка процесса/модели
-  file        Claude показал файл (mcp__lozhka__send_file): fid, name, mime, size, caption
-  permission  агент просит разрешения (режим «Спрашивать»): rid, name, input (обрезан)
-  permit      ответ владельца на просьбу: rid, decision allow | deny | all, text — что сказал агенту вместо
-  limit       лимит подписки: status warning (used — доля, resets_at) | rejected (ход упал, text — как написал Claude
-              Code) | overage; type — five_hour | seven_day | …
-  (у user — files: [{fid, name, mime, size}] — что владелец приложил; Claude получает их пути строкой; auto: resume —
-  «продолжай» после лимита или ошибки, текст рисует сайт; у error — code: rate_limit, server_error, … и text как есть)
-
-Мышление в ленту не идёт (владелец, 15.11.2026: мысли — внутри агента, на сайте — только то, что он говорит): Claude
-Code получает его скрытым (thinking display omitted) — сводку мышления ни API, ни мост не гоняют.
-Исключение — блок мышления с пометкой narration: это фраза агента для человека, её Claude Code иногда отдаёт
-блоком мышления (19.12.2026) — в ленту событием text (_is_narration).
-
-Только вживую (в базу не пишутся): delta — текст ответа по мере набора: add — дописанное с позиции at, раз в
-DELTA_FULL_SEC — text целиком (подключились посреди ответа — догоняют по нему); status — idle/running/waiting,
-context — заполненность контекста, session — карточка сессии изменилась.
-
-Режим доступа сессии (столбец access, меняется в любой момент, сайт — значком под полем; владелец 18.11.2026):
-  full — по умолчанию, как было: bypassPermissions, без вопросов;
-  ask  — правки и команды — с разрешения владельца: permission_mode default, хук PreToolUse отдаёт изменяющие инструменты
-         в can_use_tool (решение «ask» — даже если их разрешают allow-правила настроек), там — карточка на сайте и ожидание,
-         как у AskUserQuestion; чтение и поиск — без вопросов; «Разрешить всё в этой сессии» — режим full;
-  read — только чтение: хук сразу отказывает изменяющим инструментам (и тем, что разрешены allow-правилами).
-Claude Code меняет режим сразу (set_permission_mode живому процессу; хук и can_use_tool читают режим на каждом вызове),
-Codex — со следующего хода (codex_session: песочница workspace-write / read-only вместо --dangerously-bypass…).
-
-Права агента (rules.py, столбец rules; сессия, которую сайт открыл от агента Yune): какие файлы читать и писать, какие
-команды сам / с вопросом / нельзя. Сайт задаёт их при создании, сменить их нельзя (новые права — новая сессия); хук
-решает каждое действие (отказ — заметкой code rule_denied в ленте), режим SDK у такой сессии — default. Режим доступа
-действует поверх: «Спрашивать» и «Только чтение» строже прав, «Полный» их не отменяет. Только Claude Code (у Codex хука нет).
-
-Вопрос с вариантами (AskUserQuestion) приходит в can_use_tool даже в bypassPermissions (проверено 04.11.2026) —
-ход ждёт ответа владельца с сайта. Местное расширение (extension.py) может добавить свои тулы — например, запрос
-ключа в закрытое поле на сайте (события secret / secret_done, ответ — POST /sessions/{id}/secret).
-
-Отложенные сообщения (outbox): написанное, пока агент работает, ждёт конца хода — его можно изменить, отменить или
-отправить сразу (Claude Code берёт такое сообщение в идущий ход на следующем шаге, Codex — прерывает ход). Ход
-закончился без ошибки — очередь уходит одним сообщением; после «Стоп», ошибки или лимита ждёт владельца.
-Лимит подписки: «Продолжить» — сразу, «Продолжить, когда восстановится» — столбец resume_at, срабатывает sweep;
-снова упёрлись в лимит — ждём следующего окна сами.
-
-Процесс гаснет после IDLE_CLOSE_SEC тишины; следующее сообщение поднимает его снова с resume (история Claude —
-в ~/.claude/projects). Пока у процесса Claude есть фоновые команды (Bash run_in_background: сборка, brew upgrade) — не
-гасим: они его дети и умерли бы вместе с ним (19.11.2026: долгий brew upgrade убит молча через 10 минут после хода);
-дольше BG_MAX_SEC — гасим и пишем в ленту, что фоновые команды остановлены. Рестарт моста живые ходы обрывает — сессии остаются, продолжаются тем же resume.
-
-Агент сессии — столбец agent: claude (здесь), codex (codex_session.CodexSession) или агент по ACP — Gemini CLI,
-OpenCode, Cursor и другие (agents.ACP, acp_session.AcpSession) — та же лента событий. «Продолжить
-в другом агенте» (handoff) — новая сессия в том же проекте с выжимкой прежней: сообщения владельца, итоговые ответы,
-изменённые файлы; выжимка уходит агенту вместе с первым сообщением (столбец intro), в ленте — событие handoff.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -84,11 +21,11 @@ from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, 
                               PermissionResultDeny, create_sdk_mcp_server, tool)
 from claude_agent_sdk.types import (AssistantMessage, ResultMessage, StreamEvent, SystemMessage, TextBlock,
                                     ToolResultBlock, ToolUseBlock, UserMessage)
-try:                                 # старый SDK без блоков мышления — пересказов тоже нет
+try:
     from claude_agent_sdk.types import ThinkingBlock
 except ImportError:  # pragma: no cover
     ThinkingBlock = None
-try:                                 # мост на ПК может стоять со старым SDK — без событий лимита
+try:
     from claude_agent_sdk.types import RateLimitEvent
 except ImportError:  # pragma: no cover
     RateLimitEvent = None
@@ -102,36 +39,23 @@ log = logging.getLogger("claude_bridge")
 
 DATA = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
 CLI = agents.CLAUDE_CLI
-# Процесс claude — ~300 МБ; кеш промпта у API живёт 5 минут, держать процесс дольше — только память (15.11.2026)
 IDLE_CLOSE_SEC = 10 * 60
 BG_MAX_SEC = 6 * 3600
-# Авто-уборка чистых и вмерженных worktree архивных/осиротевших сессий: на старте (первый тик sweep) и раз в час
-# (было 6 часов: при сроке простоя 3 часа копия жила бы до 9)
 WORKTREE_GC_SEC = max(60, int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_GC_SEC") or 3600))
-# У открытой сессии, которая столько молчит, чистый вмерженный worktree тоже убираем (копия репозитория — сотни МБ);
-# напишут в неё — Session.ensure_cwd вернёт папку на место. 0 — не убирать. 3 часа (19.12.2026): при сутках копии
-# 10–15 задач в день держали 4–5 ГБ и дважды подряд доводили диск сервера до 93%
 WORKTREE_IDLE_SEC = int(os.environ.get("CLAUDE_BRIDGE_WORKTREE_IDLE_SEC") or 3 * 3600)
-# Облачная проверка /code-review ultra (Session.ultrareview): находки Claude Code присылает в сессию сам (task-notification)
-# — пока она идёт, процесс не гасим; дольше этого не ждём (у «claude ultrareview» по умолчанию 45 минут)
 REVIEW_MAX_SEC = 60 * 60
-# Автосжатие (переключатель «auto_compact», сайт — в окне лимитов): за столько до конца часового кэша подписки простаивающая
-# сессия с контекстом от AUTO_COMPACT_MIN_TOKENS сама делает /compact. Порог 100k (владелец 22.11.2026): сжатие — лишний
-# вызов с чтением всего контекста, а у 50–70k выжимка с подтянутыми файлами выходит почти того же размера
 AUTO_COMPACT_LEAD_SEC = 5 * 60
 AUTO_COMPACT_MIN_TOKENS = 100000
 DELTA_EVERY_SEC = 0.12
 DELTA_FULL_SEC = 3
 TRIM = 4000
 TRIM_RESULT = 6000
-PLUGINS_DIR = os.path.join(DATA, "plugins")       # плагин «yune» сессии: скиллы Yune из каталога сайта (yune_plugin)
-FILES_DIR = os.path.join(DATA, "files")           # файлы сессии: присланные владельцем и показанные Claude
+PLUGINS_DIR = os.path.join(DATA, "plugins")
+FILES_DIR = os.path.join(DATA, "files")
 MAX_FILE = 50 * 1024 * 1024
-DEDUPE_MIN = 100 * 1024                           # мельче — одинаковые копии не ищем
+DEDUPE_MIN = 100 * 1024
 
 def _model_arg(model: str | None) -> str | None:
-    """Модель для Claude Code: его пункт default и пустая — не передаём (он берёт свою), локальная («ollama:имя») — имя
-    на её сервере (адрес — окружением процесса, local_models.claude_env), остальное — как в его списке."""
     local = local_models.parse(model)
     if local:
         return local[1]
@@ -139,27 +63,21 @@ def _model_arg(model: str | None) -> str | None:
 
 
 EDIT_TOOLS = ("Edit", "MultiEdit", "Write", "NotebookEdit", "Delete")
-# Режим доступа сессии: full — без вопросов (по умолчанию), ask — изменяющее с разрешения владельца, read — только чтение
-# auto (владелец 18.11.2026) — режим auto Claude Code: безопасное он выполняет сам, сомнительное — спросит (can_use_tool → карточка)
 ACCESS = ("full", "auto", "ask", "read")
 SDK_MODE = {"full": "bypassPermissions", "auto": "auto", "ask": "default", "read": "default"}
-# Чтение, поиск и служебное — без вопросов в любом режиме. Остальное (Bash, Edit, Write, MultiEdit, NotebookEdit,
-# неизвестные и сторонние инструменты) — изменяющее: в «Спрашивать» — карточка, в «Только чтение» — отказ
 READ_TOOLS = frozenset({
     "Read", "Glob", "Grep", "LS", "NotebookRead", "WebSearch", "WebFetch", "TodoWrite", "Task", "Agent", "ToolSearch",
     "BashOutput", "TaskOutput", "KillShell", "KillBash", "ListMcpResourcesTool", "ReadMcpResourceTool", "Skill",
     "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
-    "mcp__lozhka__send_file",                                   # показать файл; тулы расширения — extension READ_TOOLS
-    "mcp__yune__request_secret",      # ключ — своя карточка с вводом на сайте
-    "mcp__yune__agent_propose",       # предложить агента: только предложение, включает пользователь (и в «Только чтение»)
+    "mcp__lozhka__send_file",
+    "mcp__yune__request_secret",
+    "mcp__yune__agent_propose",
 })
-# Инструменты MCP по глаголу в имени: get_issue, list_pages, image_list, job_status, fetch_url — чтение
 READ_VERBS = frozenset({"get", "list", "read", "search", "find", "fetch", "view", "describe", "status", "guide",
                         "lookup"})
 
 
 def reads(name: str) -> bool:
-    """Инструмент только читает: без вопросов и в «Только чтение»."""
     if name in READ_TOOLS or name in (extension.attr("READ_TOOLS") or ()):
         return True
     if name.startswith("mcp__") and name.count("__") >= 2:
@@ -168,9 +86,9 @@ def reads(name: str) -> bool:
     return False
 
 
-SECRET_WAKE_SEC = 900       # сколько ждать конца хода, чтобы сказать агенту о сохранённом ключе (_secret_wake)
+SECRET_WAKE_SEC = 900
 
-ACCESS_NOTE = {  # i18n: model
+ACCESS_NOTE = {
     "full": "[Session access mode: full — edits and commands run without confirmation.]",
     "ask": "[Session access mode: Ask — the owner confirms every file edit and command on the site; if they deny "
            "an action, don't repeat it another way — ask or suggest something else.]",
@@ -183,8 +101,8 @@ DENY_READ = ("Session mode Read-only: the owner has forbidden file edits and com
              "suggest the edit as text.")
 DENY_ASK = "The owner denied this action."
 DENY_SAID = "The owner denied this action and wrote: {}"
-RESUME_GAP = 60                     # автопродолжение — через минуту после обновления лимита
-RETRY_SEC = 30 * 60                 # когда обновится, неизвестно (Codex, текст без времени) — пробуем раз в полчаса
+RESUME_GAP = 60
+RETRY_SEC = 30 * 60
 RESUME = "The usage limit has reset — continue from where you stopped."
 RETRY = "Continue from where you stopped."
 RESTART_RESUME = (
@@ -195,10 +113,10 @@ RESTART_FIRST_TURN = (
     "[Note: the bridge restarted unexpectedly before this first turn finished. "
     "Check the current workspace/files/state so you do not redo already completed work, and finish the request below.]"
 )
-RECOVER_MAX_AGE_SEC = 30 * 60       # старше 30 минут после обрыва не дёргаем (например, ноутбук проснулся на другой день)
-RECOVER_MAX_ATTEMPTS = 2            # защита от бесконечного цикла падений (например, OOM на одной задаче)
-RECOVER_DELAY_SEC = 2.0             # дать мосту и WS-туннелю подняться до рассылки событий
-RECOVER_STAGGER_SEC = 1.5           # разносить подъём агентов, чтобы не бить по памяти разом
+RECOVER_MAX_AGE_SEC = 30 * 60
+RECOVER_MAX_ATTEMPTS = 2
+RECOVER_DELAY_SEC = 2.0
+RECOVER_STAGGER_SEC = 1.5
 RESETS_RE = re.compile(r"resets\s+(?:(?P<mon>[A-Za-z]{3})[a-z]*\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?"
                        r"\s*(?P<ap>am|pm)?\s*(?:\((?P<tz>[^)]+)\))?", re.I)
 RESETS_IN_RE = re.compile(
@@ -230,12 +148,7 @@ machine.
 Reply in the language the owner writes in, even if the machine's settings or rules ask for another language.
 """
 
-# Мост на машине пользователя (remote.py): MCP Yune на сайте — {"url": site + "/mcp", "token": "m.<машина>.<ключ машины>"}.
-# Инструменты Yune (картинки, видео, музыка, голос…) идут через сайт (его MCP) — обновление доходит до машин
-# с выкаткой сайта, мост трогать не нужно. Мост по сокету (server.py) — None.
 YUNE_MCP: dict | None = None
-# Локальный HTTP моста (remote.py → {"url", "token"}, server.py → {"socket", "token"}): stdio MCP (mcp_stdio.py)
-# для ACP-агентов и Codex вызывает POST /sessions/{id}/sendfile, чтобы они умели присылать файлы в ленту, как Claude Code.
 LOCAL_BRIDGE: dict | None = None
 YUNE_NOTE = ("Yune tools (images, video, music, voice, reading links, presentations, 3D) — mcp__yune__*: they spend "
              "the owner's Yune balance (the machine has a daily limit); files come as links — download them with curl. "
@@ -267,12 +180,10 @@ def send_file_note(visual_boards: bool = True) -> str:
     return SEND_FILE_NOTE + (VISUAL_BOARDS_NOTE if visual_boards else "")
 
 
-# ключи — как просить без расширения; расширение со своим тулом ключей отдаёт свой текст (keys_prompt)
 KEYS = ("Never ask for keys, tokens or passwords as plain text: tell the owner which env file and variable name to "
         "put them in.\n")
 
 
-# …и с MCP Yune: закрытое поле в ленте, значение мост пишет в env-файл этой машины (envfile.py)
 KEYS_YUNE = ("Never ask for keys, tokens or passwords as plain text: call request_secret (MCP server yune) — the owner "
              "types the value into a closed field on the site, it goes straight into an env file on this machine, and "
              "you get only the path and the variable name.\n")
@@ -282,7 +193,7 @@ def keys_note() -> str:
     return KEYS_YUNE if YUNE_MCP else KEYS
 
 
-def append_prompt(visual_boards: bool = True) -> str:  # i18n: model
+def append_prompt(visual_boards: bool = True) -> str:
     keys = extension.attr("keys_prompt")
     text = (APPEND
             .replace("{keys}", (keys() if keys else "") or keys_note())
@@ -291,15 +202,11 @@ def append_prompt(visual_boards: bool = True) -> str:  # i18n: model
 
 
 def yune_mcp_server(session_id: str) -> dict:
-    """Сервер MCP Yune для Claude Code: ключ машины и id сессии — сайт по нему знает, какие проекты пользователь
-    открыл агенту в этой сессии (розетка «Проекты»: «нельзя» — не видны)."""
     return {"type": "http", "url": YUNE_MCP["url"],
             "headers": {"Authorization": f"Bearer {YUNE_MCP['token']}", "X-Yune-Session": session_id}}
 
 
 def yune_mcp_file(session_id: str) -> str:
-    """Тот же сервер файлом (0600) для --mcp-config: SDK кладёт mcp_servers в командную строку, и ключ машины был виден
-    в списке процессов (24.12.2026). Claude Code читает файл при старте — после подключения его удаляют."""
     path = os.path.join(PLUGINS_DIR, f"{session_id}.mcp.json")
     os.makedirs(PLUGINS_DIR, exist_ok=True)
     if os.path.exists(path):
@@ -310,7 +217,6 @@ def yune_mcp_file(session_id: str) -> str:
 
 
 def yune_mcp_stdio_env(session_id: str) -> dict[str, str]:
-    """Переменные окружения для stdio-прокси к HTTP MCP Yune (mcp_stdio.py --proxy) — для ACP-агентов без http MCP."""
     cfg = YUNE_MCP or {}
     env = {
         "YUNE_MCP_URL": str(cfg.get("url") or ""),
@@ -323,7 +229,6 @@ def yune_mcp_stdio_env(session_id: str) -> dict[str, str]:
 
 
 def lozhka_mcp_env(session_id: str) -> dict[str, str]:
-    """Переменные окружения для stdio MCP send_file (mcp_stdio.py): адрес или сокет моста, токен и id сессии."""
     cfg = LOCAL_BRIDGE or {}
     env = {"YUNE_BRIDGE_SESSION": session_id}
     if cfg.get("url"):
@@ -336,12 +241,9 @@ def lozhka_mcp_env(session_id: str) -> dict[str, str]:
 
 
 def lozhka_mcp_script() -> str:
-    """Прямой путь к mcp_stdio.py: запускается из любой папки проекта (cwd агента), без PYTHONPATH."""
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_stdio.py")
 
 
-# Устройство, с которого владелец начал сессию (сайт берёт из User-Agent): строкой перед первым
-# сообщением (столбец intro) — один раз, в системную подсказку не идёт, кэш подсказки у всех сессий общий
 DEVICE = "[The owner started the session from: {}. Send them video as mp4 (H.264) — Safari doesn't play webm.]\n\n"
 
 
@@ -366,22 +268,13 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE INDEX IF NOT EXISTS outbox_session_idx ON outbox (session, ts);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-# Столбцы, добавленные позже (SQLite: ADD COLUMN без IF NOT EXISTS — проверяем сами)
 COLUMNS = {"agent": "TEXT NOT NULL DEFAULT 'claude'", "intro": "TEXT", "origin": "TEXT", "resume_at": "REAL",
            "access": "TEXT NOT NULL DEFAULT 'full'", "rules": "TEXT",
-           # кэш контекста у Anthropic (сайт предлагает сжать, когда он остывает): время последнего запроса хода, срок
-           # жизни (подписка — час, ключ API и докупка сверх лимита — 5 минут) и размер контекста в токенах
            "cache_at": "REAL", "cache_ttl": "INTEGER", "ctx_tokens": "INTEGER",
-           # «Отложить» на сайте (задачи): автосжатие такую не трогает — владелец к ней пока не вернётся
            "snoozed": "INTEGER NOT NULL DEFAULT 0",
-           # ветка сессии в отдельном worktree (сайт: другая или новая ветка в черновике); NULL — папка проекта как есть
            "branch": "TEXT",
-           # 1 — ветку создала сама сессия (branch_new / авто-ветка): при удалении чистой/вмерженной можно убрать и ветку
            "branch_owned": "INTEGER NOT NULL DEFAULT 0",
-           # timestamp начала активного хода (NULL когда idle/waiting): после падения/рестарта моста позволяет
-           # определить прерванные на полуслове сессии и автоматически продолжить их
            "active_turn": "REAL",
-           # сколько раз подряд сессию автопродолжали после рестарта без успешного завершения хода (защита от цикла)
            "recover_count": "INTEGER NOT NULL DEFAULT 0"}
 
 
@@ -390,8 +283,6 @@ class BridgeError(Exception):
 
 
 def _cache_fields(usage: dict | None, row: dict) -> dict:
-    """Ход прочёл или записал кэш — кэш живёт заново с конца хода; срок — по тому, куда Claude Code писал (1h / 5m).
-    Ход без запросов к API (ошибка до запроса) кэш не трогает."""
     usage = usage or {}
     made = usage.get("cache_creation") or {}
     if not (usage.get("cache_read_input_tokens") or usage.get("cache_creation_input_tokens")):
@@ -401,7 +292,6 @@ def _cache_fields(usage: dict | None, row: dict) -> dict:
 
 
 async def _ps() -> list[tuple[int, int, int, str]]:
-    """(pid, ppid, секунд с запуска, команда) всех процессов; нет ps — пусто."""
     try:
         proc = await asyncio.create_subprocess_exec("ps", "-A", "-o", "pid=,ppid=,etimes=,args=",
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -417,16 +307,12 @@ async def _ps() -> list[tuple[int, int, int, str]]:
 
 
 def _bg_text(args: str) -> str:
-    """Сама команда из обёртки Bash Claude Code: «source …/shell-snapshots/… && eval '<команда>' \\< /dev/null && pwd …»."""
     m = re.search(r"eval '(.*)' \\?< /dev/null", args, re.S)
     text = m.group(1).replace("'\"'\"'", "'").replace("'\\''", "'") if m else args
     return " ".join(text.split())[:400]
 
 
 async def bg_list(client) -> list[dict]:
-    """Фоновые команды процесса Claude (Bash run_in_background, Monitor): каждую инструмент запускает обёрткой
-    «source ~/.claude/shell-snapshots/… && eval …» — прямой ребёнок CLI с этой строкой и есть команда (серверы MCP —
-    без неё). Сайт показывает их строкой «В фоне» и может остановить (bg_kill)."""
     pid = getattr(getattr(getattr(client, "_transport", None), "_process", None), "pid", None)
     if not pid or os.name == "nt":
         return []
@@ -435,8 +321,6 @@ async def bg_list(client) -> list[dict]:
 
 
 async def bg_kill(client, pid: int) -> bool:
-    """Остановить фоновую команду: она и всё, что она запустила (дети — раньше), SIGTERM, через 3 с — SIGKILL. Только
-    команды этого процесса Claude (bg_list), не любой pid."""
     if pid not in {b["pid"] for b in await bg_list(client)}:
         return False
     rows = await _ps()
@@ -460,9 +344,6 @@ async def bg_kill(client, pid: int) -> bool:
 
 
 def match_answers(questions: list, answers: dict) -> dict:
-    """Ответы сайта → ключи-вопросы ровно как у агента: Claude Code сверяет ответ с вопросом по полному тексту, а
-    сайт мог получить его обрезанным (_trim, лимит ключа в server.py) — тогда агент видел «The user did not answer»
-    (23.11.2026: вопрос 567 знаков, ключ ответа обрезан до 500). Свой ключ: точный текст → начало текста → по порядку."""
     texts = [str((q or {}).get("question") or "") for q in questions if isinstance(q, dict)]
     out, left = {}, dict(answers or {})
     for text in texts:
@@ -470,22 +351,18 @@ def match_answers(questions: list, answers: dict) -> dict:
             out[text] = left.pop(text)
             continue
         for key in list(left):
-            head = re.split(r"\n…\[(?:ещё |\d+ more)", key, 1)[0]  # хвост _trim — и прежний, русский
+            head = re.split(r"\n…\[(?:ещё |\d+ more)", key, 1)[0]
             if head and text.startswith(head):
                 out[text] = left.pop(key)
                 break
     rest = [t for t in texts if t not in out]
-    for text, key in zip(rest, list(left)):        # что не сошлось по тексту — по порядку вопросов
+    for text, key in zip(rest, list(left)):
         out[text] = left.pop(key)
     out.update(left)
     return out
 
 
 def _is_narration(block) -> bool:
-    """Блок мышления-пересказ: мышление сессия получает скрытым (display omitted — пустой текст), а фразы для человека
-    Claude Code иногда присылает таким же блоком с текстом и подписью с меткой «narration» (19.12.2026, Claude Code
-    2.1.353). Подпись — base64 protobuf; настоящие мысли (локальные модели присылают их с текстом) помечены «thinking»
-    и в ленту не идут — по решению владельца от 15.11.2026."""
     if ThinkingBlock is None or not isinstance(block, ThinkingBlock) or not (block.thinking or "").strip():
         return False
     try:
@@ -505,7 +382,6 @@ def _trim(value, limit: int = TRIM):
 
 
 def resets_from_text(text: str, now: float | None = None) -> float | None:
-    """«You've hit your 5-hour limit · resets 8:40pm (Asia/Tokyo)» / «Resets in 2h8m31s» → unix-время."""
     m_in = RESETS_IN_RE.search(text or "")
     if m_in and any(m_in.group(k) for k in ("d", "h", "m", "s")):
         delta = (int(m_in["d"] or 0) * 86400 + int(m_in["h"] or 0) * 3600
@@ -557,44 +433,41 @@ class Session:
         self.row = row
         self.id = row["id"]
         self.client: ClaudeSDKClient | None = None
-        self.proc_cost = 0.0            # total_cost_usd Claude Code — накопительный за процесс; ход = разница
+        self.proc_cost = 0.0
         self.reader: asyncio.Task | None = None
         self.lock = asyncio.Lock()
         self.status = "idle"
         self.pending: dict[str, tuple[str, asyncio.Future]] = {}
-        self._answer_files: dict[str, list[dict]] = {}  # файлы, приложенные к живому ответу на вопрос (rid → [file_info])
-        self.asks: dict[tuple[str, str], dict] = {}     # ключи, которых ждёт агент: (имя, файл) → {rid, task, waiters}
-        self.pay_asks: dict[str, dict] = {}             # платёжные заявки в ленте: id → {rid, task, waiters, released}
+        self._answer_files: dict[str, list[dict]] = {}
+        self.asks: dict[tuple[str, str], dict] = {}
+        self.pay_asks: dict[str, dict] = {}
         self.last_active = time.monotonic()
         self.live = ""
         self.live_sent = 0.0
-        self.live_at = 0                    # сколько текста ответа уже ушло сайту (delta add)
+        self.live_at = 0
         self.live_full = 0.0
         self.live_tail: asyncio.TimerHandle | None = None
-        self.outbox: list[dict] = bridge.outbox(self.id)    # отложенные сообщения: ждут конца хода
-        self.stopped = False                # «Стоп» — очередь ждёт владельца, а не уходит сама
-        self.turn_failed = False            # ход упал (ошибка, лимит) — очередь тоже ждёт
-        self.close_after_turn = False       # закрыть процесс после хода (ошибка входа → перечитать коннекторы)
-        self.restart_after_turn = False     # модель сменилась на другой сервер (облако ↔ Ollama ↔ LM Studio) посреди хода
-        self.compacted = False              # в ходе было сжатие контекста (compact_boundary)
-        self.auto_resume = False            # ход запущен автопродолжением: снова лимит — ждём следующего окна
+        self.outbox: list[dict] = bridge.outbox(self.id)
+        self.stopped = False
+        self.turn_failed = False
+        self.close_after_turn = False
+        self.restart_after_turn = False
+        self.compacted = False
+        self.auto_resume = False
         self.limit_reset: float | None = None
-        self.access_told: str | None = None     # режим доступа, о котором агент уже знает в этом процессе моста
-        self.shells: dict[str, dict] = {}       # «!» с сайта: идущие команды владельца (shid → процесс)
-        self.shell_ctx: list[dict] = []         # их итоги — агенту вместе со следующим сообщением владельца
-        self._term: dict | None = None          # живой PTY-терминал шторки Workspace (отдельно от ленты чата)
-        self.review: dict | None = None         # идущая облачная проверка (ultrareview): {task, until, url}
-        self.agents: dict[str, dict] = {}       # идущие задачи агентов (Agent/Task: суб- и фоновые) — «В фоне»
+        self.access_told: str | None = None
+        self.shells: dict[str, dict] = {}
+        self.shell_ctx: list[dict] = []
+        self._term: dict | None = None
+        self.review: dict | None = None
+        self.agents: dict[str, dict] = {}
 
-    steer = True                            # сообщение посреди хода агент берёт на следующем шаге (у Codex — нет)
-    access_notes = ACCESS_NOTE              # о режиме доступа — агенту (у Codex — про песочницу)
-    access_modes = ACCESS                   # какие режимы показать на сайте (старые мосты поля не шлют — три прежних)
+    steer = True
+    access_notes = ACCESS_NOTE
+    access_modes = ACCESS
 
-    # ── карточка и события ──────────────────────────────────────────────────
 
     def _track_task(self, kind: str, data: dict) -> None:
-        """Задачи агентов процесса Claude (инструмент Agent/Task: субагенты и фоновые агенты) — для строки «В фоне» на
-        сайте. Фоновые команды Bash сюда не идут: их видно по процессам (bg_list) и там же их останавливают."""
         tid = str(data.get("task_id") or "")
         if not tid:
             return
@@ -625,7 +498,6 @@ class Session:
             task["tokens"] = int(usage.get("total_tokens") or task["tokens"])
 
     def agents_public(self) -> list[dict]:
-        """Идущие задачи агентов — сайту: что делает, последний инструмент, сколько шагов, сколько идёт."""
         if not self.client:
             return []
         now = time.time()
@@ -633,17 +505,12 @@ class Session:
                 for a in self.agents.values()]
 
     async def stop_agent(self, tid: str) -> bool:
-        """Остановить задачу агента (как TaskStop в Claude Code)."""
         if not self.client or tid not in self.agents:
             return False
         await self.client.stop_task(tid)
         return True
 
     async def bg_stop_many(self, items: list) -> list[dict]:
-        """Owner stopped background tasks from the site: one click, several clicks within 3 s or «Stop all» — the site
-        sends them in one request. Kill them together and tell the agent once, before the kills: otherwise every kill
-        reaches it as «failed, exit code 144», it takes that for a crash and runs the command again (13.12.2026).
-        The note goes straight into the running turn (or starts one); the kill notifications land in the same turn."""
         if not self.client:
             return []
         shells = {b["pid"]: b["cmd"] for b in await bg_list(self.client)}
@@ -685,26 +552,21 @@ class Session:
 
     def public(self) -> dict:
         r = self.row
-        # пустое название — пустым: подпись «Новая сессия» ставит сайт на языке витрины
         return {"id": r["id"], "title": r["title"] or "", "project": r["project"],
                 "project_name": r["project_name"], "cwd": r["cwd"], "model": r["model"], "effort": r["effort"],
                 "branch": r.get("branch"),
                 "agent": r.get("agent") or "claude", "origin": r.get("origin"),
                 "created": r["created"], "updated": r["updated"], "context": r["context"], "cost": r["cost"],
                 "cache_at": r.get("cache_at"), "cache_ttl": r.get("cache_ttl"), "ctx_tokens": r.get("ctx_tokens"),
-                # автосжатие моста включено — сайт не зовёт «Сжать» руками
                 "auto_compact": self.bridge.auto_compact if (r.get("agent") or "claude") == "claude" else None,
                 "status": self.status, "live": bool(self.client),
                 "pending": [{"rid": rid, "kind": kind} for rid, (kind, _f) in self.pending.items()],
                 "queue": [{"qid": q["qid"], "ts": q["ts"], "text": q["text"], "files": q.get("files_info") or [],
                            "parts": [t for t in q.get("parts") or [] if t] or None, "hold": bool(q.get("hold"))} for q in self.outbox],
                 "resume_at": r.get("resume_at"), "steer": self.steer,
-                # режим доступа: поле есть — мост умеет режимы (сайт показывает значок под полем; старые мосты — без него)
                 "access": self.access, "access_modes": list(self.access_modes),
-                "shell": True,                  # мост умеет «!» — команду владельца в терминале (shell); старые — без поля
-                # права агента (rules.py): есть — сессия идёт от агента Yune, мост проверяет каждое действие
+                "shell": True,
                 "rules": self.rules,
-                # идёт облачная проверка /code-review ultra: находки придут в сессию сами (ultrareview)
                 "review": ({"url": self.review.get("url"), "until": self.review["until"]}
                            if getattr(self, "review", None) else None)}
 
@@ -719,7 +581,6 @@ class Session:
             return None
 
     def _sdk_mode(self) -> str:
-        """Режим SDK: у сессии с правами агента — default (каждое действие решает хук), иначе — по режиму доступа."""
         return "default" if self.rules else SDK_MODE[self.access]
 
     @property
@@ -747,7 +608,6 @@ class Session:
                     self.bridge.db.execute("UPDATE sessions SET active_turn = ? WHERE id = ?", (val, self.id))
 
     async def ensure_cwd(self) -> None:
-        """Папку простаивавшей сессии могла убрать уборка worktree — вернуть до запуска процесса или команды."""
         self.last_active = time.monotonic()
         async with self.bridge.wt_lock:
             if not projects.is_missing_worktree(self.row.get("cwd")):
@@ -759,16 +619,11 @@ class Session:
                 raise BridgeError(str(e)) from None
             log.info("[%s] restored worktree %s", self.id, self.row["cwd"])
 
-    # ── процесс claude ──────────────────────────────────────────────────────
 
     def _host_tools(self) -> list:
         tools = extension.attr("tools")
         return list(tools(self)) if tools else []
 
-    # ── доска вариантов (владелец 12.12.2026): файл на каждый вариант, сайт ничего не режет ───────────────────────────
-    # Раньше агент присылал одну картинку-сетку, а сайт резал её на cols×rows — сетки с заголовком и полями резались
-    # поперёк, а пометки к вырезанной плитке не прикладывались. Теперь у каждого варианта свой файл; один файл — без доски.
-    # mode: choice — выбор галочками (как было), feedback — только смотреть и оставлять пометки, без галочек
     BOARD_MAX = 16
 
     def _local_path(self, raw: str) -> str:
@@ -776,7 +631,6 @@ class Session:
         return path if os.path.isabs(path) else os.path.join(self.row["cwd"], path)
 
     def file_event(self, path: str, caption: str, raw_board=None) -> tuple[dict, str]:
-        """Событие «файл» для ленты (send_file): один файл или доска из файлов. Возвращает (событие, ответ агенту)."""
         caption = str(caption or "")[:1000]
         board = raw_board if isinstance(raw_board, dict) else None
         items = [it for it in (board or {}).get("items") or [] if isinstance(it, dict)] if board else []
@@ -785,7 +639,6 @@ class Session:
                               "variant as its own image or video file; the site no longer slices a grid image")
         with_path = [it for it in items if str(it.get("path") or "").strip()][:self.BOARD_MAX]
         if len(with_path) < 2:
-            # один вариант — это просто файл: доска не нужна
             single = (with_path[0].get("path") if with_path else "") or path
             if not str(single or "").strip():
                 raise BridgeError("empty path")
@@ -839,11 +692,6 @@ class Session:
 
         return send_file
 
-    # ── другие агенты этой машины (владелец 25.11.2026, как в T3 Code) ─────────────────────────────────────────────
-    # Claude Code поручает задачу Codex, Antigravity (Gemini), OpenCode… — та же машина и тот же проект: мост заводит
-    # отдельную сессию того агента (её видно на сайте своей строкой, с логотипом агента), шлёт ей задание и ждёт конца
-    # хода; ответ агента — результатом инструмента. В ленте Claude Code — карточка со ссылкой на сессию-поручение, в
-    # ней — ссылка обратно. Поручения из поручения не даём (один уровень)
     def _agent_tools(self) -> list:
         if str(self.row.get("origin") or "").startswith("sub:"):
             return []
@@ -878,7 +726,6 @@ class Session:
             return int(row["n"] or 0)
 
         async def wait_turn(child, mark: int, minutes: float) -> dict:
-            """Конец хода сессии-поручения (событие result после mark) → {done, answer, error}."""
             stop = time.monotonic() + max(0.0, min(120.0, minutes)) * 60
             while True:
                 rows = self.bridge.db.execute("SELECT data FROM events WHERE session = ? AND id > ? ORDER BY id",
@@ -900,7 +747,7 @@ class Session:
 
         def report(child, got: dict) -> dict:
             name = agents.NAMES.get(child.row.get("agent") or "", "agent")
-            if child.row.get("branch") and child.row.get("branch") != self.row.get("branch"):   # где его правки
+            if child.row.get("branch") and child.row.get("branch") != self.row.get("branch"):
                 name += f" (branch {child.row['branch']}, folder {child.row['cwd']})"
             if not got["done"]:
                 return text(f"{name} is still working (session {child.id}). Call agent_result with this session_id later.")
@@ -927,7 +774,6 @@ class Session:
                     agent = str(args.get("agent") or "")
                     if agent not in agents.NAMES:
                         return text("Unknown agent; one of: " + ", ".join(agents.NAMES), True)
-                    # своя ветка — своя папка worktree (новая — от HEAD этой сессии); без ветки — в той же папке
                     branch, tree = str(args.get("branch") or "").strip() or None, None
                     if branch:
                         try:
@@ -950,7 +796,7 @@ class Session:
                 await child.send(prompt, mode="now" if child.status == "idle" else "later")
             except BridgeError as e:
                 return text(f"Not started: {e}", True)
-            except Exception as e:                     # агент не запустился (не вошёл, нет программы) — сказать Claude
+            except Exception as e:
                 log.exception("agent_run")
                 return text(f"Not started: {e}", True)
             if args.get("wait") is False:
@@ -968,7 +814,6 @@ class Session:
                 return text(str(e), True)
             if child.row.get("origin") != "sub:" + self.id:
                 return text("Not a session delegated from this one", True)
-            # ответ последнего хода: от последнего сообщения (user) — дальше
             row = self.bridge.db.execute("SELECT MAX(id) AS n FROM events WHERE session = ? AND data LIKE '%\"kind\": \"user\"%'",
                                          (child.id,)).fetchone()
             mark = int(row["n"] or 0)
@@ -977,17 +822,13 @@ class Session:
 
         return [agent_run, agent_result]
 
-    mcp_file = ""           # --mcp-config с ключом машины — только на время старта процесса (_ensure)
+    mcp_file = ""
 
     def _options(self) -> ClaudeAgentOptions:
         r = self.row
-        # локальная модель (Ollama, LM Studio): тот же Claude Code с адресом API локального сервера, без облачного входа;
-        # мышление — как решит сервер модели (adaptive и уровни — параметры облачного API)
         local = local_models.is_local(r["model"])
         extra = {"chrome": None} if self.bridge.chrome else {}
         if not self.rules:
-            # без флага Claude Code отказывает set_permission_mode("bypassPermissions") для сессии, стартовавшей в
-            # default/auto; сам по себе bypass он не включает, но позволяет поднять режим на ходу без рассинхрона
             extra["allow-dangerously-skip-permissions"] = None
         if self.mcp_file:
             extra["mcp-config"] = self.mcp_file
@@ -995,22 +836,14 @@ class Session:
             cli_path=CLI, cwd=r["cwd"], model=_model_arg(r["model"]), effort=None if local else r["effort"] or None,
             env=local_models.claude_env(r["model"]),
             permission_mode=self._sdk_mode(), can_use_tool=self._can_use_tool,
-            # режим доступа — на каждом вызове инструмента (меняется посреди сессии без перезапуска процесса)
             hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[self._pre_tool])]},
-            # тулы местного расширения (extension.py) — рядом с «показать файл»
-            # раскладку по соседним сессиям (open_sessions) владелец отключил 16.11.2026: по замеру почти не окупается
             mcp_servers={"lozhka": create_sdk_mcp_server("lozhka", tools=self._host_tools()
                                                          + [self._file_tool()] + self._agent_tools())},
             include_partial_messages=True, setting_sources=["user", "project", "local"],
             system_prompt={"type": "preset", "preset": "claude_code", "append": append_prompt(self.visual_boards)},
-            # мышление — скрытым: на сайт его не шлём, сводку (по-английски) незачем и получать (15.11.2026)
             thinking=None if local else {"type": "adaptive", "display": "omitted"},
-            # строка потока больше 1 МБ (снимок экрана в ответе инструмента) роняла чтение по умолчанию (14.11.2026)
             max_buffer_size=64 * 1024 * 1024,
-            # Claude в Chrome (переключатель машины в окне лимитов, владелец 20.11.2026): без флага сессия Chrome не видит,
-            # даже когда расширение стоит; действует с нового процесса
             extra_args=extra,
-            # скиллы Yune — плагином «yune» (yune:<имя>): имя и описание, текст — инструментом skill (yune_plugin)
             plugins=[{"type": "local", "path": self.plugin_dir}] if getattr(self, "plugin_dir", None) else [],
             resume=r["claude_id"] or None, stderr=lambda line: log.debug("[%s] %s", self.id, line))
 
@@ -1019,7 +852,7 @@ class Session:
             if self.client:
                 return
             await self.ensure_cwd()
-            if YUNE_MCP:                    # каталог сайта на момент старта процесса; нет ответа — без плагина
+            if YUNE_MCP:
                 self.plugin_dir = await asyncio.to_thread(yune_plugin.build, YUNE_MCP, self.id, PLUGINS_DIR)
                 self.mcp_file = yune_mcp_file(self.id)
             try:
@@ -1044,7 +877,7 @@ class Session:
             if reader:
                 reader.cancel()
             for kind, fut in self.pending.values():
-                if kind != "payment" and not fut.done():       # заявку решает владелец, а не закрытие процесса
+                if kind != "payment" and not fut.done():
                     fut.set_result(None)
             if client:
                 try:
@@ -1069,15 +902,13 @@ class Session:
                 return
             log.warning("[%s] reader: %s", self.id, e)
             self._event({"kind": "error", "code": "process", "text": str(e)[:500]})
-        if self.client is not client:       # закрыл close() — процесс гасит он; второй disconnect падал на None.returncode
+        if self.client is not client:
             return
         self.client = None
         self.reader = None
         self.agents.clear()
         self._set_status("idle")
         self._live({"kind": "session", "session": self.public()})
-        # Чтение кончилось — процесс claude гасим: иначе он жил дальше без нас, доделывал ход втёмную (сообщение,
-        # отправленное в идущий ход, — тоже), а следующее сообщение поднимало второй процесс на ту же беседу (14.11.2026)
         try:
             await client.disconnect()
         except Exception as e:  # noqa: BLE001
@@ -1091,7 +922,6 @@ class Session:
             return
         now = time.monotonic()
         self.live_sent = now
-        # дописанное, а не весь текст каждые 0,12 с; первый кусок и раз в 3 с — целиком
         if now - self.live_full >= DELTA_FULL_SEC or self.live_at == 0:
             self.live_full = now
             self._live({"kind": "delta", "text": self.live})
@@ -1131,8 +961,6 @@ class Session:
             self._rate_limit(msg.rate_limit_info)
             return
         if isinstance(msg, AssistantMessage) and msg.error and not msg.parent_tool_use_id:
-            # Ошибка API — текстом от Claude Code («You've hit your 5-hour limit · resets 8:40pm»): не ответом, а
-            # событием с кодом — сайт рисует карточку с кнопками
             text = " ".join(b.text for b in msg.content if isinstance(b, TextBlock)).strip()
             self._api_error(str(msg.error), text)
             return
@@ -1147,8 +975,6 @@ class Session:
                     if not parent:
                         self._delta_reset()
                 elif _is_narration(block):
-                    # пересказ для человека: Claude Code иногда отдаёт промежуточную фразу («Освободил 2 ГБ, дальше
-                    # смотрю…») блоком мышления с пометкой narration — это речь агента, не мысли; в ленту текстом
                     self._event({"kind": "text", "text": block.thinking.strip(), "parent": parent,
                                  **({"uuid": msg_uuid} if msg_uuid else {})})
                 elif isinstance(block, ToolUseBlock):
@@ -1174,7 +1000,7 @@ class Session:
                     self.bridge.update(self.id, claude_id=claude_id)
             elif msg.subtype == "compact_boundary":
                 self.compacted = True
-                self._event({"kind": "note", "code": "compacted", "text": "Context compacted"})   # text — старым сайтам
+                self._event({"kind": "note", "code": "compacted", "text": "Context compacted"})
             elif msg.subtype in ("task_started", "task_progress", "task_notification", "task_updated"):
                 self._track_task(msg.subtype, msg.data or {})
             if msg.subtype in ("task_notification", "task_updated") and self.review:
@@ -1189,16 +1015,10 @@ class Session:
             self.live = ""
             if msg.session_id and msg.session_id != self.row["claude_id"]:
                 self.bridge.update(self.id, claude_id=msg.session_id)
-            # total_cost_usd — сумма за весь процесс Claude Code (0.53 → 5.04 → 5.43), не за ход: прежде её прибавляли
-            # к стоимости сессии на каждом ходе. Ход — разница с прошлым итогом (меньше — процесс новый)
             total = msg.total_cost_usd or 0.0
             turn_cost = total - self.proc_cost if total >= self.proc_cost else total
             self.proc_cost = total
-            # локальная модель бесплатна: Claude Code считает её ход по ценам облака незнакомой модели
             cost = 0.0 if local_models.is_local(self.row["model"]) else turn_cost
-            # ход из одного /compact (0 шагов): Claude Code ещё отдаёт размер и кэш прежнего контекста — сайт снова звал
-            # «Сжать 66k», автосжатие ждало старый срок. Сжатого ещё нет ни в кэше, ни в замере — до следующего хода пусто.
-            # Сжатие посреди хода (контекст кончился) — после него были запросы, замер верный
             compacted = self.compacted and not msg.num_turns
             self.compacted = False
             cache = {"cache_at": None, "context": None, "ctx_tokens": None} if compacted else _cache_fields(msg.usage, self.row)
@@ -1215,17 +1035,14 @@ class Session:
                 asyncio.create_task(self._context())
             asyncio.create_task(self._after_turn())
 
-    # ── лимит подписки и ошибки API ────────────────────────────────────────
 
     def _rate_limit(self, info) -> None:
-        """Состояние лимита от Claude Code: в мост (общий на все сессии — лимит у аккаунта), предупреждение — в ленту
-        один раз на окно лимита."""
         kind = info.rate_limit_type or "five_hour"
         state = {"status": info.status, "type": kind, "resets_at": info.resets_at, "used": info.utilization,
                  "overage": info.overage_status}
         self.bridge.limit_state(kind, state)
         if info.status == "rejected" and info.overage_status == "allowed":
-            status = "overage"                  # подписка кончилась, а работа идёт за доплату
+            status = "overage"
         elif info.status == "allowed_warning":
             status = "warning"
         else:
@@ -1237,8 +1054,6 @@ class Session:
     def _api_error(self, code: str, text: str) -> None:
         if code != "rate_limit":
             if code == "authentication_failed":
-                # процесс стартовал с протухшим входом и не подгрузил коннекторы claude.ai —
-                # гасим после хода, чтобы следующий ход поднял свежий процесс с новым входом
                 self.close_after_turn = True
             self._event({"kind": "error", "code": code, "text": text[:2000]})
             return
@@ -1247,11 +1062,10 @@ class Session:
         kind = (known or {}).get("type") or ("seven_day" if "weekly" in text.lower() else "five_hour")
         self.limit_reset = resets
         self._event({"kind": "limit", "status": "rejected", "type": kind, "resets_at": resets, "text": text[:600]})
-        if self.auto_resume:                # автопродолжение снова упёрлось в лимит — ждём следующего окна
+        if self.auto_resume:
             self.schedule_resume()
 
     def _last_limit_reset(self) -> float | None:
-        """Если мост перезапускался после события limit — берём resets_at из последней записи ленты."""
         rows = self.bridge.db.execute(
             "SELECT data, ts FROM events WHERE session = ? AND data LIKE '%\"limit\"%' ORDER BY id DESC LIMIT 10",
             (self.id,),
@@ -1267,7 +1081,6 @@ class Session:
         return None
 
     def schedule_resume(self, at: float | None = None) -> None:
-        """«Продолжить, когда восстановится»: время — из лимита (+ минута), иначе — попытка через полчаса."""
         now = time.time()
         reset = self.limit_reset or self._last_limit_reset()
         if reset and not self.limit_reset:
@@ -1281,7 +1094,6 @@ class Session:
             self.bridge.update(self.id, resume_at=None)
 
     async def resume(self, auto: bool = False) -> None:
-        """Продолжить после лимита или ошибки: отложенные сообщения — вместе с «продолжай»."""
         if self.row.get("resume_at"):
             self.bridge.update(self.id, resume_at=None)
         if self.status != "idle":
@@ -1291,7 +1103,6 @@ class Session:
         await self._flush([q for q in self.outbox if not q.get("hold")], lead=lead)
 
     async def _sync_branch(self) -> None:
-        """Если агент переключил ветку (git checkout / git switch) — обновляем ветку сессии и шапку."""
         if self.row.get("project") == "server" or not self.row.get("cwd"):
             return
         try:
@@ -1302,7 +1113,6 @@ class Session:
             self.bridge.update(self.id, branch=br)
 
     async def _after_turn(self) -> None:
-        """Ход закончился: синхронизируем ветку; без ошибки и «Стоп» — отложенные сообщения уходят одним следующим сообщением."""
         await self._sync_branch()
         failed, self.turn_failed = self.turn_failed, False
         close, self.close_after_turn = self.close_after_turn, False
@@ -1311,7 +1121,7 @@ class Session:
             log.info("[%s] auth error — closing process so next turn reloads sign-in and connectors", self.id)
             await self.close()
         elif restart and self.client and self.status == "idle" and not self.pending:
-            await self.close()              # модель на другом сервере — следующий ход поднимет процесс с её окружением
+            await self.close()
         if failed or self.stopped:
             return
         self.auto_resume = False
@@ -1336,7 +1146,6 @@ class Session:
         self._live({"kind": "context", "percent": percent, "total": usage.get("totalTokens"),
                     "max": usage.get("maxTokens")})
 
-    # ── вопросы и ключи: ход ждёт владельца ─────────────────────────────────
 
     async def _wait(self, rid: str, kind: str):
         fut = asyncio.get_running_loop().create_future()
@@ -1351,8 +1160,6 @@ class Session:
                 self._set_status("running" if self.client else "idle")
                 self._live({"kind": "session", "session": self.public()})
 
-    # Ключ через MCP Yune (request_secret): вызов агента короткий (клиенты MCP рвут его на минуте), карточка живёт дольше —
-    # повторный вызов с тем же именем и файлом ждёт её же. Агент закончил ход — сохранённый ключ будит сессию.
 
     async def ask_secret(self, name: str, purpose: str, path: str, wait: float) -> dict:
         name = name.strip()
@@ -1393,7 +1200,7 @@ class Session:
         finally:
             had = self.pending.pop(rid, None) is not None
             if had or self.status == "waiting":
-                if self.status == "waiting":        # ход мог уже кончиться (idle) — тогда не трогаем
+                if self.status == "waiting":
                     self._set_status("running")
                 self._live({"kind": "session", "session": self.public()})
         if value is None:
@@ -1403,7 +1210,7 @@ class Session:
                 result = await self._secret_save(path, name, value)
             except (envfile.SecretError, OSError) as e:
                 result = {"state": "failed", "path": path, "error": str(e)}
-            except Exception:  # noqa: BLE001 — текст чужой ошибки не показываем: в нём может быть значение
+            except Exception:  # noqa: BLE001
                 log.error("[%s] secret %s was not saved", self.id, name)
                 result = {"state": "failed", "path": path, "error": "internal error"}
             value = None
@@ -1425,11 +1232,10 @@ class Session:
                 "note": "The file is not in .gitignore — add it." if bare else ""}
 
     async def _secret_wake(self, ask: dict, key: tuple[str, str], result: dict) -> None:
-        """Ответили, когда агент вызова не держал: спросит снова — получит итог; закончил ход — будим сессию."""
         for _ in range(SECRET_WAKE_SEC // 2):
             await asyncio.sleep(2)
             if self.asks.get(key) is not ask:
-                return                          # агент сам спросил ещё раз
+                return
             if self.status == "idle":
                 break
         if self.asks.get(key) is ask:
@@ -1439,9 +1245,6 @@ class Session:
         await self._flush([q for q in self.outbox if not q.get("hold")],
                           lead=f"[The owner entered {key[0]}: saved to {key[1]}. {result.get('note') or ''} Continue.]")
 
-    # Платёжная заявка через MCP (request_payment): карточка в ленте сессии, ожидание до wait сек, при решении позже — будим
-    # сессию. Состояние заявки — только в базе сайта: «Стоп», закрытие процесса и перезапуск моста её не решают, карточка
-    # живёт до ответа владельца или срока ttl. Разрешение платить выдаёт тоже только сайт, один раз (claim_approval).
 
     async def ask_payment(self, payment: dict, wait: float, ttl: float | None = None) -> dict:
         rid = str(payment.get("id") or "")
@@ -1482,7 +1285,7 @@ class Session:
                 if self.status == "waiting":
                     self._set_status("running")
                 self._live({"kind": "session", "session": self.public()})
-        if not isinstance(result, dict):        # сессию удалили: решения не было, итог не выдумываем
+        if not isinstance(result, dict):
             if self.pay_asks.get(rid) is ask:
                 del self.pay_asks[rid]
             return {"state": "waiting", "rid": rid}
@@ -1496,14 +1299,12 @@ class Session:
         if entry and entry[0] == "payment":
             self.resolve(rid, "payment", payment)
             return
-        # Поздний отчёт (payment_report: sent/failed/uncertain) или решение, которого мост уже не ждал (перезапускался)
         self._event({"kind": "payment_done", "rid": rid, "payment": payment})
         if payment.get("status") in ("approved", "declined"):
             ask = self.pay_asks[rid] = {"rid": rid, "waiters": 0}
             asyncio.create_task(self._payment_wake(ask, rid, payment))
 
     def _payment_release(self) -> None:
-        """«Стоп»: вызов агента оборван — никто его ответа не ждёт. Карточка остаётся, решение разбудит сессию."""
         for ask in self.pay_asks.values():
             if "released" in ask:
                 ask["released"].set()
@@ -1519,7 +1320,6 @@ class Session:
         if self.pay_asks.get(rid) is ask:
             del self.pay_asks[rid]
         st = payment.get("status")
-        # «Стоп» до решения: отказ и так ничего не меняет, а «Подтвердить» — явная команда владельца продолжать
         if st not in ("approved", "declined") or self.status != "idle" or (self.stopped and st != "approved"):
             return
         if st == "approved":
@@ -1536,13 +1336,10 @@ class Session:
         await self._flush([q for q in self.outbox if not q.get("hold")], lead=lead)
 
     async def _pre_tool(self, data: dict, tool_use_id, ctx) -> dict:
-        """Хук PreToolUse: решение по режиму доступа раньше allow-правил настроек и режима SDK. full и чтение — без
-        мнения ({}); read — отказ сразу; ask — «спросить»: вызов уходит в can_use_tool, там ждём владельца."""
         name = str((data or {}).get("tool_name") or "")
         access = self.access
         rules = self.rules
         if rules and name != "AskUserQuestion":
-            # права агента: нельзя — отказ сразу; спросить — карточка; можно — дальше решает режим доступа сессии
             verdict, why = self._rule(rules, name, (data or {}).get("tool_input") or {})
             if verdict == "deny":
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -1554,14 +1351,13 @@ class Session:
                                                "permissionDecisionReason": DENY_READ}}
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
         if access in ("full", "auto") or reads(name):
-            return {}                           # auto — решает сам Claude Code; спросит — придёт в can_use_tool
+            return {}
         if access == "read":
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": DENY_READ}}
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
 
     def _rule(self, rules: dict, name: str, inp: dict) -> tuple[str, str]:
-        """Решение по правам агента; отказ — заметкой в ленту (сайт собирает из них журнал прав агента)."""
         verdict, why = agent_rules.decide(rules, name, inp, self.row["cwd"], reads(name))
         if verdict == "deny":
             what = inp.get("command") or inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or name
@@ -1604,8 +1400,6 @@ class Session:
         return PermissionResultAllow(updated_input={**inp, "answers": answers})
 
     async def _permit(self, name: str, inp: dict, ctx):
-        """«Спрашивать»: карточка на сайте (событие permission, пуш), ход ждёт ответа владельца. Запретил с текстом —
-        агент получает текст вместо действия; «Разрешить всё в этой сессии» — режим full."""
         rid = getattr(ctx, "tool_use_id", None) or uuid.uuid4().hex[:12]
         self._event({"kind": "permission", "rid": rid, "name": name, "input": _trim(inp, 1500),
                      "agent_id": getattr(ctx, "agent_id", None)})
@@ -1618,13 +1412,11 @@ class Session:
             await self.set_access("full")
         if decision in ("allow", "all"):
             return PermissionResultAllow(updated_input=inp)
-        if self.access == "read":                # пока ждали, владелец включил «Только чтение»
+        if self.access == "read":
             return PermissionResultDeny(message=DENY_READ)
         return PermissionResultDeny(message=DENY_SAID.format(said) if said else DENY_ASK)
 
     async def set_access(self, access: str) -> None:
-        """Режим доступа сессии. Claude Code — сразу (живому процессу set_permission_mode), Codex — со следующего хода.
-        Ждущие разрешения решаются новым режимом: «Полный доступ» — разрешить, «Только чтение» — запретить."""
         if access not in ACCESS:
             raise BridgeError("no such mode")
         if access == self.access:
@@ -1641,12 +1433,10 @@ class Session:
     async def _apply_access(self) -> None:
         client = self.client
         if not client:
-            return                          # следующий процесс поднимется с новым режимом (_options)
+            return
         try:
             await client.set_permission_mode(self._sdk_mode())
         except Exception as e:  # noqa: BLE001
-            # CLI не смог сменить режим на ходу — хук и can_use_tool всё равно смотрят на новый режим,
-            # а процесс перезапустим, когда ход закончится (чтобы режим CLI не расходился с базой)
             log.info("[%s] set_permission_mode: %s", self.id, e)
             if self.status == "idle":
                 await self.close()
@@ -1654,8 +1444,6 @@ class Session:
                 self.restart_after_turn = True
 
     def _access_note(self) -> str:
-        """Режим доступа — агенту в конце сообщения, когда поменялся (в ленту не попадает). Новая сессия в полном
-        доступе — ничего; после рестарта моста про режим «Спрашивать» / «Только чтение» напоминаем снова."""
         access, told = self.access, self.access_told
         self.access_told = access
         if access == told or (told is None and access == "full"):
@@ -1687,8 +1475,6 @@ class Session:
 
     async def answer_question(self, rid: str, answers: dict[str, str], fids: list[str] | None = None,
                               answer: dict | None = None) -> bool:
-        """Ответ на вопрос (AskUserQuestion / ask_question). Приложенные файлы вкладываются прямо в ответ агенту
-        (True — дублирующий /send не нужен); если мост перезапускался, продолжаем сессию с ответами и файлами."""
         entry = self.pending.get(rid)
         if entry and entry[0] == "question":
             files = self._resolve_fids(fids)
@@ -1745,12 +1531,9 @@ class Session:
         await self._submit(prompt, images)
         return True
 
-    # ── действия владельца ──────────────────────────────────────────────────
 
     async def send(self, text: str, fids: list[str] | None = None, answer: dict | None = None,
                    mode: str = "auto") -> None:
-        """Сообщение владельца. Агент работает — в очередь (mode later; now — сразу в идущий ход), свободен — сразу,
-        вместе с тем, что ждало в очереди."""
         text = text.strip()
         files = [f for f in (self.bridge.file_info(self.id, fid) for fid in (fids or [])[:20]) if f]
         if not text and not files:
@@ -1759,7 +1542,7 @@ class Session:
             self.visual_boards = bool(answer["visual_boards"])
         self.last_active = time.monotonic()
         if self.row.get("snoozed"):
-            self.bridge.update(self.id, snoozed=0)          # написал в отложенную — снова в работе
+            self.bridge.update(self.id, snoozed=0)
         if self.row.get("recover_count"):
             self.bridge.update(self.id, recover_count=0)
         if not self.row["title"]:
@@ -1772,8 +1555,6 @@ class Session:
         item = {"qid": uuid.uuid4().hex[:12], "ts": time.time(), "text": text, "files": [f["fid"] for f in files],
                 "files_info": [{k: f[k] for k in ("fid", "name", "mime", "size")} for f in files], "answer": answer}
         if mode != "now" and (self.status != "idle" or mode == "later"):
-            # Отложенные подряд — одно сообщение: второе почти всегда дополнение к первому (владелец, 14.11.2026).
-            # Дописываем в последнее ждущее, если его сейчас не правят
             last = self.outbox[-1] if self.outbox and not self.outbox[-1].get("hold") else None
             if last:
                 last["parts"] = (last.get("parts") or [last["text"]]) + [text]
@@ -1791,7 +1572,6 @@ class Session:
         await self._flush(ready + [item])
 
     async def queue_action(self, qid: str, op: str, text: str | None = None) -> None:
-        """Отложенное сообщение: edit (новый текст), hold (владелец правит — не отправлять), cancel, now."""
         item = next((q for q in self.outbox if q["qid"] == qid), None)
         if not item:
             raise BridgeError("message already sent")
@@ -1808,7 +1588,7 @@ class Session:
             self._unqueue([item])
         elif op == "now":
             if self.status != "idle" and not self.steer:
-                await self.stop()               # Codex не берёт сообщение посреди хода — прерываем ход
+                await self.stop()
                 self.stopped = False
             await self._flush([item])
             return
@@ -1822,8 +1602,6 @@ class Session:
         self.bridge.outbox_drop(self.id, gone)
 
     async def _flush(self, items: list[dict], lead: str = "", emit_resume: bool = True) -> None:
-        """Сообщения — в ленту и агенту одним сообщением (несколько отложенных — одним, через пустую строку). lead — текст
-        агенту перед ними («лимит восстановился — продолжай»); сообщений нет — в ленте «продолжай» (auto: resume)."""
         if self.status == "idle":
             self.turn_failed = self.stopped = self.close_after_turn = False
         self._unqueue([q for q in items if q["qid"] in {o["qid"] for o in self.outbox}])
@@ -1837,8 +1615,6 @@ class Session:
         if isinstance(answer, dict) and "visual_boards" in answer:
             self.visual_boards = bool(answer["visual_boards"])
         if items:
-            # режим ответа хода — в событии: сайт рисует ответ плеером, только если ход шёл в «Видео», а не по
-            # нынешнему выбору под полем (иначе смена режима перекрашивала прежние ответы)
             self._event({"kind": "user", "text": said,
                          "files": [{k: f[k] for k in ("fid", "name", "mime", "size")} for f in files] or None,
                          **({"mode": str(answer.get("mode") or "text")} if answer else {})})
@@ -1853,18 +1629,13 @@ class Session:
         await self._submit(text, images)
 
     async def _submit(self, text: str, images: list[str]) -> None:
-        # Сайт получает ответ сразу (сообщение уже в ленте, «Работает»), а процесс claude поднимается фоном:
-        # запуск с resume — секунды, и всё это время поле ввода висело с неотправленным текстом
         self._set_status("running")
         asyncio.create_task(self._deliver(text))
 
-    answer_mode: str | None = None       # режим ответа, о котором агент уже знает в этом процессе моста
-    visual_boards: bool = True           # подсказка про визуальные доски выбора (настройка в профиле пользователя)
+    answer_mode: str | None = None
+    visual_boards: bool = True
 
     def _answer_note(self, answer: dict | None) -> str:
-        """Режим ответа на сайте («Текстом» / «Аудио» / «Видео») — агенту в конце сообщения, в ленту не попадает.
-        Полные правила — при первом ходе и смене режима, дальше короткое напоминание. После рестарта моста про
-        возобновлённую сессию не знаем, что агент уже слышал, — правила ещё раз (текстовый режим — короткой строкой)."""
         if not answer:
             return ""
         mode, last = str(answer.get("mode") or "text"), self.answer_mode
@@ -1872,13 +1643,12 @@ class Session:
         if mode == last:
             note = str(answer.get("short") or "")
         elif mode == "text" and last is None and not self.row.get("claude_id"):
-            note = ""                               # новая сессия в обычном режиме — говорить не о чем
+            note = ""
         else:
             note = str(answer.get("rules") or "")
         return "\n\n" + note[:20000] if note else ""
 
     def _with_intro(self, text: str) -> str:
-        """Первое сообщение сессии-продолжения: выжимка прежней сессии перед ним (один раз)."""
         intro = self.row.get("intro")
         if not intro:
             return text
@@ -1895,20 +1665,12 @@ class Session:
             self._set_status("idle")
 
     async def compact(self) -> None:
-        """«Сжать контекст» с сайта (кэш остыл или вот-вот остынет): /compact Claude Code — без пометок режима ответа и
-        доступа, они стали бы указаниями для выжимки."""
         if (self.row.get("agent") or "claude") != "claude" or self.status != "idle":
-            raise BridgeError("compact: Claude Code, idle only")     # сайт кнопку иначе не показывает
+            raise BridgeError("compact: Claude Code, idle only")
         self.turn_failed = self.stopped = self.close_after_turn = False
-        await self._submit("/compact", [])          # конец — событие compact_boundary («Контекст сжат») и итог хода
+        await self._submit("/compact", [])
 
     async def ultrareview(self, args: str, confirm: bool) -> dict:
-        """Облачная проверка «/code-review ultra» — запросом хоста SDK ultrareview_launch (как у VS Code), а не текстом:
-        слэш-команде в сессии без окна Claude Code оплату не подтверждает. confirm=False — только превью от Claude Code
-        (что проверит, примерная цена; ничего не запускает и не списывает) — ответ сразу. confirm=True — запуск с
-        согласием на оплату из usage credits аккаунта Claude: сборка и загрузка ветки бывают долгими, поэтому фоном —
-        итог событием в ленте, ошибка — текстом и итогом хода с ошибкой (их ждёт поручение). Находки Claude Code
-        пришлёт в сессию сам (task-notification) — процесс держим до них (sweep, REVIEW_MAX_SEC)."""
         if (self.row.get("agent") or "claude") != "claude":
             raise BridgeError("ultrareview: Claude Code sessions only")
         if self.status != "idle" or self.pending:
@@ -1934,7 +1696,7 @@ class Session:
             raise BridgeError("ultrareview: this Claude Agent SDK can't send host requests — update the bridge")
         try:
             res = await query._send_control_request(request, timeout=timeout)
-        except Exception as e:  # noqa: BLE001 — старый Claude Code отвечает «unknown subtype»: обновить claude
+        except Exception as e:  # noqa: BLE001
             raise BridgeError(f"ultrareview: {e}") from None
         return res if isinstance(res, dict) else {}
 
@@ -1961,9 +1723,6 @@ class Session:
 
     async def rewind(self, event_id: int, text: str = "", fids: list[str] | None = None,
                      answers: dict | None = None, answer: dict | None = None) -> dict:
-        """Откат текущей сессии Claude Code до выбранного сообщения пользователя или вопроса (AskUserQuestion):
-        хвост событий после точки удаляется, транскрипт Claude форкается в новый claude_id, и ход сразу запускается
-        с новым текстом или новым ответом на вопрос."""
         if (self.row.get("agent") or "claude") != "claude":
             raise BridgeError("rewind is only supported for Claude Code")
         row = self.bridge.db.execute(
@@ -2065,14 +1824,9 @@ class Session:
             await self._submit(prompt, images)
         return {"after_id": after_id, "upto_id": upto_id, "session": self.public()}
 
-    # ── «!» в поле сайта: команда владельца в терминале машины (как «!» в Claude Code; владелец 26.11.2026) ──────────
-    # Выполняет мост, не агент: в папке сессии, от пользователя моста, оболочкой входа (zsh/bash; Windows — PowerShell),
-    # без ввода с клавиатуры. В ленту — событие shell (команда), по ходу — живые куски вывода shell_out, в конце — shell_end
-    # с выводом и кодом выхода. Итог агент получит со следующим сообщением владельца (_shell_note) — отдельного хода нет.
-    # Режим доступа не ограничивает: он про агента, а это рука владельца
-    SHELL_TIMEOUT = 600                     # сек: дольше — останавливаем
-    SHELL_KEEP = 60000                      # знаков вывода в ленте (длиннее — начало и конец)
-    SHELL_AGENT = 30000                     # знаков вывода агенту
+    SHELL_TIMEOUT = 600
+    SHELL_KEEP = 60000
+    SHELL_AGENT = 30000
 
     async def shell(self, cmd: str) -> str:
         cmd = cmd.strip()
@@ -2093,7 +1847,7 @@ class Session:
 
     @staticmethod
     def _shell_argv(cmd: str) -> list[str]:
-        if os.name == "nt":                 # вывод PowerShell — в UTF-8 (японская Windows иначе отдаёт cp932)
+        if os.name == "nt":
             return ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
                     "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + cmd]
         sh = os.environ.get("SHELL")
@@ -2165,7 +1919,7 @@ class Session:
         sh["stopped"] = True
         proc = sh["proc"]
         self._shell_kill(proc)
-        try:                                # не ушла за 3 с — добить
+        try:
             await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=3)
         except asyncio.TimeoutError:
             try:
@@ -2177,7 +1931,6 @@ class Session:
                 pass
 
     def _shell_note(self) -> str:
-        """Команды владельца с прошлого сообщения — агенту, как «!» в Claude Code (bash-input / bash-stdout)."""
         if not self.shell_ctx:
             return ""
         parts = ["The owner ran these commands in the session's terminal themselves (output for your context):"]
@@ -2187,7 +1940,6 @@ class Session:
         self.shell_ctx = []
         return "\n".join(parts)
 
-    # ── живой PTY-терминал шторки Workspace (отдельно от ленты чата, со стримингом и Ctrl+C) ────────────────
 
     _TERM_MAX_BUF = 65536
     _TERM_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x07")
@@ -2373,7 +2125,6 @@ class Session:
             self._event({"kind": "note", "code": "stopped", "text": "Stopped"})
 
     async def configure(self, model: str | None, effort: str | None) -> None:
-        """Модель и уровень — из списка Claude Code (agents.models). Уровня, которого у новой модели нет, не передаём."""
         changes = {}
         old_model = self.row["model"]
         if model and model != self.row["model"]:
@@ -2393,9 +2144,9 @@ class Session:
         self.bridge.update(self.id, **changes)
         if self.client:
             if ("effort" in changes or moved) and self.status == "idle":
-                await self.close()          # effort и сервер модели — параметры запуска: следующий ход поднимет новый процесс
+                await self.close()
             elif moved:
-                self.restart_after_turn = True      # посреди хода процесс не трогаем — новый с конца хода
+                self.restart_after_turn = True
             elif "model" in changes:
                 await self.client.set_model(_model_arg(target))
         name = next((m["name"] for m in agents.models("claude") if m["id"] == self.row["model"]), self.row["model"])
@@ -2416,14 +2167,13 @@ class Bridge:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {ddl}")
         self.sessions: dict[str, Session] = {}
         self.subscribers: set[asyncio.Queue] = set()
-        self.limits: dict[str, dict] = {}           # лимиты подписки Claude по окнам: последнее от Claude Code
-        self.limit_seen: set[tuple] = set()         # предупреждения, уже показанные в ленте
-        self.auto_compacted: dict[str, float] = {}  # сессия → cache_at, по которому автосжатие уже было (не повторять)
-        self._last_wt_gc: float = 0.0               # последний прогон сборщика неиспользуемых worktree (monotonic)
-        self.wt_lock = asyncio.Lock()               # уборка worktree и его возврат — по очереди
-        self.shutting_down: bool = False            # True во время shutdown(): active_turn в БД не обнуляется
+        self.limits: dict[str, dict] = {}
+        self.limit_seen: set[tuple] = set()
+        self.auto_compacted: dict[str, float] = {}
+        self._last_wt_gc: float = 0.0
+        self.wt_lock = asyncio.Lock()
+        self.shutting_down: bool = False
 
-    # ── база ────────────────────────────────────────────────────────────────
 
     def _row(self, sid: str) -> dict | None:
         row = self.db.execute("SELECT * FROM sessions WHERE id = ? AND archived = 0", (sid,)).fetchone()
@@ -2458,7 +2208,6 @@ class Bridge:
         self.publish({"session": sid, **event})
         return event
 
-    # ── настройки моста (общие на все сессии) ────────────────────────────────
 
     def setting(self, key: str, default: str | None = None) -> str | None:
         row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -2472,13 +2221,14 @@ class Bridge:
         return self.setting("auto_compact") == "1"
 
     @property
+    def drop_merged_branches(self) -> bool:
+        return self.setting("drop_merged_branches", "1") != "0"
+
+    @property
     def chrome(self) -> bool:
         return self.setting("chrome") == "1"
 
     async def restart_idle(self) -> None:
-        """Гасит процессы Claude Code, которые сейчас ничего не делают: следующее сообщение поднимет их с новыми
-        настройками (resume). Идущий ход, ждущий ответа владельца и фоновые команды не трогаем — подхватят настройку,
-        когда процесс погаснет сам (sweep)."""
         for session in list(self.sessions.values()):
             if (session.client and session.status == "idle" and not session.pending and not session.review
                     and (session.row.get("agent") or "claude") == "claude"
@@ -2486,7 +2236,6 @@ class Bridge:
                 log.info("[%s] settings changed — closing idle process", session.id)
                 await session.close()
 
-    # ── отложенные сообщения ────────────────────────────────────────────────
 
     def outbox(self, sid: str) -> list[dict]:
         rows = self.db.execute("SELECT data FROM outbox WHERE session = ? ORDER BY ts", (sid,)).fetchall()
@@ -2499,7 +2248,6 @@ class Bridge:
     def outbox_drop(self, sid: str, qids) -> None:
         self.db.executemany("DELETE FROM outbox WHERE session = ? AND qid = ?", [(sid, q) for q in qids])
 
-    # ── лимиты подписки (общие на все сессии Claude) ────────────────────────
 
     def limit_state(self, kind: str, state: dict) -> None:
         self.limits[kind] = {**state, "ts": time.time()}
@@ -2512,7 +2260,6 @@ class Bridge:
         return True
 
     def limit_rejected(self) -> dict | None:
-        """Окно, в которое упёрлись (последнее rejected с будущим обновлением)."""
         now = time.time()
         hit = [v for v in self.limits.values() if v["status"] == "rejected" and (v.get("resets_at") or 0) > now]
         return max(hit, key=lambda v: v["ts"]) if hit else None
@@ -2539,7 +2286,6 @@ class Bridge:
                intro: str | None = None, origin: str | None = None, access: str | None = None,
                rules: dict | None = None, branch: str | None = None, cwd: str | None = None,
                branch_owned: bool = False, visual_boards: bool = True) -> Session:
-        """cwd — папка worktree ветки branch (projects.branch_dir, server.py); без неё — папка проекта."""
         card = projects.resolve(project)
         if not card:
             raise BridgeError("no such project")
@@ -2555,9 +2301,9 @@ class Bridge:
         rules = agent_rules.clean(rules)
         if rules and agent != "claude":
             raise BridgeError("agent permissions are only for Claude Code")
-        if rules:                               # агент знает свои права с первого сообщения
+        if rules:
             intro = agent_rules.summary(rules) + (intro or "")
-        if card.get("note"):                    # вид проекта (projects.VIEWS): над какой витриной работаем
+        if card.get("note"):
             intro = card["note"].strip() + "\n\n" + (intro or "")
         sid, now = uuid.uuid4().hex[:12], time.time()
         self.db.execute("INSERT INTO sessions (id, project, project_name, cwd, model, effort, created, updated, agent, "
@@ -2573,8 +2319,6 @@ class Bridge:
         return session
 
     def digest(self, sid: str) -> dict:
-        """Выжимка сессии для продолжения в другом агенте: сообщения владельца, итоговые ответы ходов (последний текст
-        перед result), изменённые файлы. Логи команд и промежуточные шаги не передаются."""
         rows = self.db.execute("SELECT data FROM events WHERE session = ? ORDER BY id", (sid,)).fetchall()
         mine, answers, files, last = [], [], [], None
         for row in rows:
@@ -2599,14 +2343,10 @@ class Bridge:
         return {"messages": mine, "answers": answers, "files": files}
 
     def outside(self) -> list[dict]:
-        """Сессии Claude Code, начатые не через мост (терминал, VS Code, приложение) и ещё не перенесённые (outside.py)."""
         known = {r["claude_id"] for r in self.db.execute("SELECT claude_id FROM sessions WHERE claude_id IS NOT NULL")}
         return outside.listing(known)
 
     def adopt(self, claude_id: str) -> tuple[Session, dict]:
-        """Перенести сессию из терминала: своя строка с тем же claude_id (продолжение — тем же resume, с полным
-        контекстом Claude), история журнала — событиями ленты, название — ai-title Claude Code или начало первого
-        сообщения (сайт потом придумывает короткое). Уже перенесённая — та же сессия."""
         row = self.db.execute("SELECT id FROM sessions WHERE claude_id = ?", (claude_id,)).fetchone()
         path = outside.path_of(claude_id)
         item = outside.info(path) if path else None
@@ -2644,7 +2384,6 @@ class Bridge:
         return session, item
 
     def handoff(self, sid: str, agent: str, model: str | None = None, effort: str | None = None) -> Session:
-        """Продолжить сессию в другом агенте: новая сессия в том же проекте с выжимкой этой."""
         old = self.get(sid)
         row = old.row
         if agent not in agents.NAMES:
@@ -2677,7 +2416,6 @@ class Bridge:
         return session
 
     def handoff_pack(self, sid: str) -> dict:
-        """Собрать пакет переноса сессии на другую машину: выжимка контекста + незакоммиченный git-патч."""
         from . import local_tools
         old = self.get(sid)
         row = old.row
@@ -2703,7 +2441,6 @@ class Bridge:
     def handoff_receive(self, project: str, agent: str, pack: dict, *, model: str | None = None,
                         effort: str | None = None, branch: str | None = None, cwd: str | None = None,
                         branch_owned: bool = False, patch_result: dict | None = None) -> Session:
-        """Принять перенесённую с другой машины сессию: создать сессию с контекстом и статусом патча."""
         if agent not in agents.NAMES:
             raise BridgeError("no such agent")
         from_machine = str(pack.get("from_machine_name") or pack.get("from_machine") or "another machine")
@@ -2759,7 +2496,6 @@ class Bridge:
                 fut.set_result(None)
         self.db.execute("UPDATE sessions SET archived = 1, resume_at = NULL WHERE id = ?", (sid,))
         self.db.execute("DELETE FROM outbox WHERE session = ?", (sid,))
-        # лента и файлы удалённой сессии больше не открываются — не храним (карточка остаётся для handoff)
         self.db.execute("DELETE FROM events WHERE session = ?", (sid,))
         shutil.rmtree(os.path.join(FILES_DIR, sid), ignore_errors=True)
         self.sessions.pop(sid, None)
@@ -2770,14 +2506,12 @@ class Bridge:
             log.exception("[%s] worktree cleanup", sid)
 
     def _active_worktree_state(self) -> tuple[set[str], set[str]]:
-        """(realpath папок cwd активных сессий, имена веток активных сессий)."""
         rows = self.db.execute("SELECT cwd, branch FROM sessions WHERE archived = 0").fetchall()
         cwds = {os.path.realpath(r["cwd"]) for r in rows if r["cwd"]}
         branches = {r["branch"] for r in rows if r["branch"]}
         return cwds, branches
 
     async def _cleanup_session_worktree(self, sid: str, cwd: str | None, branch_owned: bool) -> dict | None:
-        """Если удалённая сессия жила в своём worktree и он больше никем не занят — убрать, когда чисто и всё слито."""
         if not cwd or not projects.is_managed_worktree(cwd):
             if projects.is_missing_worktree(cwd) and (branch_owned or projects.is_auto_worktree_dir(cwd)):
                 row = self.db.execute("SELECT project, branch FROM sessions WHERE id = ?", (sid,)).fetchone()
@@ -2797,7 +2531,6 @@ class Bridge:
         return res
 
     async def _gc_worktrees(self) -> list[dict]:
-        """Фоновая уборка чистых и вмерженных worktree от архивных/осиротевших сессий."""
         active_cwds, active_branches = self._active_worktree_state()
         rows = self.db.execute("SELECT cwd, branch_owned FROM sessions WHERE archived = 1").fetchall()
         archived_owned: dict[str, bool] = {}
@@ -2809,47 +2542,64 @@ class Bridge:
         cleaned = await asyncio.to_thread(projects.gc_worktrees, active_cwds, archived_owned, active_branches)
         for item in cleaned:
             log.info("[gc] cleaned worktree %s (branch=%s)", item["cwd"], item.get("removed_branch") or "-")
-        return cleaned + await self._gc_idle_worktrees()
+        cleaned += await self._gc_idle_worktrees()
+        await self._gc_idle_branches()
+        return cleaned
 
     def _idle_worktrees(self) -> dict[str, list[str]]:
-        """worktree → его открытые сессии, если все они молчат дольше WORKTREE_IDLE_SEC и ничего не держат."""
         by_cwd: dict[str, list] = {}
         for r in self.db.execute("SELECT id, cwd, updated, active_turn, resume_at FROM sessions WHERE archived = 0"):
             if projects.is_managed_worktree(r["cwd"]):
                 by_cwd.setdefault(os.path.realpath(r["cwd"]), []).append(r)
-        old, mono = time.time() - WORKTREE_IDLE_SEC, time.monotonic()
+        return {cwd: [r["id"] for r in rows] for cwd, rows in by_cwd.items() if all(self._row_idle(r) for r in rows)}
 
-        def idle(r) -> bool:
-            if r["updated"] > old or r["active_turn"] or r["resume_at"]:
-                return False
-            s = self.sessions.get(r["id"])
-            return not s or not (s.client or s.status != "idle" or s.pending or s.outbox or s.shells or s.review
-                                 or (s._term or {}).get("alive") or mono - s.last_active < WORKTREE_IDLE_SEC)
-        return {cwd: [r["id"] for r in rows] for cwd, rows in by_cwd.items() if all(idle(r) for r in rows)}
+    def _row_idle(self, r) -> bool:
+        if r["updated"] > time.time() - WORKTREE_IDLE_SEC or r["active_turn"] or r["resume_at"]:
+            return False
+        s = self.sessions.get(r["id"])
+        return not s or not (s.client or s.status != "idle" or s.pending or s.outbox or s.shells or s.review
+                             or (s._term or {}).get("alive")
+                             or time.monotonic() - s.last_active < WORKTREE_IDLE_SEC)
+
+    async def _gc_idle_branches(self) -> None:
+        if WORKTREE_IDLE_SEC <= 0 or not self.drop_merged_branches:
+            return
+        async with self.wt_lock:
+            busy: set[str] = set()
+            by_project: dict[str, set[str]] = {}
+            for r in self.db.execute("SELECT id, project, cwd, branch, branch_owned, updated, active_turn, resume_at "
+                                     "FROM sessions WHERE archived = 0 AND branch IS NOT NULL"):
+                if not self._row_idle(r):
+                    busy.add(r["branch"])
+                elif ((r["branch_owned"] or projects.is_auto_worktree_dir(r["cwd"]))
+                        and projects.is_missing_worktree(r["cwd"])):
+                    by_project.setdefault(r["project"], set()).add(r["branch"])
+            for project, names in by_project.items():
+                gone = await asyncio.to_thread(projects.drop_idle_branches, project, names, busy)
+                if gone:
+                    log.info("[gc] dropped merged branches in %s: %s", project, ", ".join(gone))
 
     async def _gc_idle_worktrees(self) -> list[dict]:
-        """Чистые вмерженные worktree давно молчащих открытых сессий: папку убираем, ветку и сессию оставляем."""
         if WORKTREE_IDLE_SEC <= 0:
             return []
         cleaned = []
         for cwd in self._idle_worktrees():
             async with self.wt_lock:
-                sids = self._idle_worktrees().get(cwd)      # пока ждали, в сессию могли написать
+                sids = self._idle_worktrees().get(cwd)
                 if not sids:
                     continue
                 res = await asyncio.to_thread(projects.cleanup_worktree, cwd, restorable=True)
                 if not res["removed_worktree"]:
                     log.info("[gc] kept idle worktree %s (%s)", cwd, res["reason"])
                     continue
-                for sid in sids:                            # вернуть — на той ветке, что была в папке
+                for sid in sids:
                     self.db.execute("UPDATE sessions SET branch = ? WHERE id = ?", (res["branch"], sid))
                     if sid in self.sessions:
                         self.sessions[sid].row["branch"] = res["branch"]
-                log.info("[gc] cleaned idle worktree %s (branch=%s kept)", cwd, res["branch"])
+                log.info("[gc] cleaned idle worktree %s (branch=%s)", cwd, res["branch"])
                 cleaned.append(res)
         return cleaned
 
-    # ── файлы сессии: DATA/files/<сессия>/<fid>-<имя> ───────────────────────
 
     def _file_dir(self, sid: str) -> str:
         path = os.path.join(FILES_DIR, sid)
@@ -2857,7 +2607,6 @@ class Bridge:
         return path
 
     def save_file(self, sid: str, name: str, data: bytes) -> dict:
-        """Файл владельца (или копия файла с сервера) → {fid, name, mime, size, path}."""
         if len(data) > MAX_FILE:
             raise BridgeError("file is larger than 50 MB")
         name = os.path.basename(name or "file").strip().replace("/", "_")[:120] or "file"
@@ -2883,7 +2632,6 @@ class Bridge:
         return info
 
     def _same_file(self, sid: str, data: bytes) -> str | None:
-        """Файл этой же сессии с тем же содержимым: агент присылает один ролик много раз."""
         if len(data) < DEDUPE_MIN:
             return None
         folder = self._file_dir(sid)
@@ -2900,11 +2648,10 @@ class Bridge:
 
     @staticmethod
     def _link_copy(same: str, path: str) -> None:
-        """Копия → жёсткая ссылка на прежний файл. Не умеет файловая система — остаётся обычная копия."""
         tmp = path + ".link"
         try:
             os.link(same, tmp)
-            os.utime(tmp)            # срок хранения — от последнего показа
+            os.utime(tmp)
             os.replace(tmp, path)
         except OSError:
             try:
@@ -2927,7 +2674,6 @@ class Bridge:
         return {"fid": fid, "name": name, "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
                 "size": os.path.getsize(path), "path": path}
 
-    # ── живой поток ─────────────────────────────────────────────────────────
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
@@ -2948,11 +2694,9 @@ class Bridge:
 
     @staticmethod
     async def _bg_commands(client) -> int:
-        """Сколько фоновых команд у процесса Claude (bg_list). Windows и неизвестный процесс — 0: там гасим, как раньше."""
         return len(await bg_list(client))
 
     async def sweep(self) -> None:
-        """Гасит процессы, которые молчат IDLE_CLOSE_SEC и ничего не ждут; продолжает сессии, ждавшие лимита."""
         while True:
             await asyncio.sleep(30)
             due = self.db.execute("SELECT id FROM sessions WHERE resume_at IS NOT NULL AND resume_at <= ? "
@@ -2985,7 +2729,7 @@ class Bridge:
                     continue
                 if (session.client and session.status == "idle" and not session.pending
                         and now - session.last_active > IDLE_CLOSE_SEC):
-                    if session.review:          # облачная проверка: её находки придут только в живой процесс
+                    if session.review:
                         if session.review["until"] > time.time():
                             continue
                         log.info("[%s] ultrareview: no findings in %d min — closing", session.id, REVIEW_MAX_SEC // 60)
@@ -2999,14 +2743,10 @@ class Bridge:
                     log.info("[%s] idle — closing", session.id)
                     session.bg_logged = False
                     if bg:
-                        session._event({"kind": "note", "code": "bg_stopped"})     # текст — на языке сайта (server.js noteText)
+                        session._event({"kind": "note", "code": "bg_stopped"})
                     await session.close()
 
     async def _auto_compact(self) -> None:
-        """Автосжатие: кэш контекста подписки (час) кончается через AUTO_COMPACT_LEAD_SEC — /compact, пока сжатие ещё
-        читает контекст из кэша; следующее сообщение пойдёт с коротким контекстом, а не запишет весь заново. Кэш на
-        5 минут (ключ API, докупка сверх лимита) не трогаем — сжимали бы сразу после каждого хода. По одному сроку кэша —
-        одна попытка: не вышло (лимит, ошибка) — до следующего хода не повторяем."""
         if not self.auto_compact:
             return
         now = time.time()
@@ -3022,12 +2762,10 @@ class Bridge:
             if session.status != "idle" or session.pending or session.outbox or self.limit_rejected():
                 continue
             log.info("[%s] cache expires soon — auto compact", session.id)
-            session._event({"kind": "note", "code": "auto_compact"})      # текст — на языке сайта (server.js noteText)
+            session._event({"kind": "note", "code": "auto_compact"})
             await session.compact()
 
     async def close_idle_agent(self, agent: str) -> None:
-        """После успешного входа в агента гасим его простаивающие процессы, чтобы следующий ход поднялся с новым
-        входом и свежезагруженными коннекторами."""
         for session in list(self.sessions.values()):
             if (session.row.get("agent") or "claude") != agent:
                 continue
@@ -3039,8 +2777,6 @@ class Bridge:
             await session.close()
 
     def _turn_interrupted(self, sid: str) -> tuple[bool, dict | None]:
-        """Проверяет по последним событиям ленты, действительно ли ход оборвался посреди работы
-        (не закончился result/error/limit и не ждёт ответа на question/permission/secret)."""
         rows = self.db.execute(
             "SELECT data FROM events WHERE session = ? ORDER BY id DESC LIMIT 40", (sid,)
         ).fetchall()
@@ -3066,9 +2802,6 @@ class Bridge:
         return True, last_user
 
     async def recover_interrupted(self, delay: float = RECOVER_DELAY_SEC, stagger: float = RECOVER_STAGGER_SEC) -> int:
-        """После падения/рестарта моста автоматически продолжает сессии, которые были в status='running'.
-        Сбрасывает active_turn сразу, ограничивает возраст (RECOVER_MAX_AGE_SEC) и число попыток подряд
-        (RECOVER_MAX_ATTEMPTS), чтобы одна падающая задача не завела бесконечный цикл рестартов."""
         now = time.time()
         rows = self.db.execute(
             "SELECT id, active_turn, recover_count, resume_at, claude_id, agent FROM sessions "

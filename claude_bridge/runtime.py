@@ -1,22 +1,3 @@
-"""Свой Python моста: версия с OpenSSL 3.5+ (постквантовый TLS), одна и та же на всех машинах.
-
-Мост держит связь с Yune тем OpenSSL, с которым собран его Python. На машине он бывает старым (python.org 3.11 — OpenSSL
-1.1.1, Ubuntu 24.04 — 3.0), и обновления кода моста этого не меняли. Поэтому мост ставит себе Python сам: сборка
-python-build-standalone под процессор машины, адрес и sha256 — здесь, в подписанном релизе.
-
-  needed()        почему Python моста пора заменить ("" — не нужно, None — на этой машине не умеем)
-  prepare(cfg)    скачать, сверить хеш, собрать окружение рядом (.venv-next) и проверить его связью с сайтом;
-                  работающий мост и сессии не трогает
-  swap()          поставить готовое окружение на место .venv — перед самым перезапуском (update.restart)
-  cleanup()       после удачного подключения убрать прежнее окружение и старые сборки Python
-
-Не вышло на любом шаге — прежнее окружение цело, мост работает дальше, сайт покажет причину, мост попробует снова.
-
-Замена версии: scripts/bridge/pins.py правит блок pins здесь и в установщиках. Python на Маке — новая программа для
-системы: она заново спросит доступ к папкам, поэтому без нужды версию не менять.
-
-Модуль — только стандартная библиотека на верхнем уровне: на Windows окружение меняет отдельный процесс (--swap).
-"""
 from __future__ import annotations
 
 import asyncio
@@ -34,7 +15,6 @@ import time
 
 log = logging.getLogger("claude_bridge")
 
-# pins:begin (scripts/bridge/pins.py)
 PY_VERSION = "3.13.18"
 PY_RELEASE = "20261215"
 PY_SHA256 = {
@@ -48,7 +28,6 @@ PY_SHA256 = {
     "x86_64-pc-windows-msvc": "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932",
     "aarch64-pc-windows-msvc": "5c4f730b340221d5513ca9f6490d85e987b7ea295287534bd03a5b4712e0b6db",
 }
-# pins:end
 PY_URL = ("https://github.com/astral-sh/python-build-standalone/releases/download/{release}/"
           "cpython-{version}%2B{release}-{triple}-install_only_stripped.tar.gz")
 MIN_OPENSSL = (3, 5)
@@ -60,23 +39,19 @@ APP = os.path.dirname(PKG)
 VENV, NEXT, OLD = (os.path.join(APP, n) for n in (".venv", ".venv-next", ".venv-old"))
 READY = os.path.join(NEXT, "yune-ready.json")
 DATA = os.environ.get("CLAUDE_BRIDGE_DATA") or os.path.expanduser("~/.yune-bridge")
-REPORT = os.path.join(DATA, "runtime.json")     # что заменили — сайту после перезапуска
+REPORT = os.path.join(DATA, "runtime.json")
 WINDOWS = os.name == "nt"
 
-STATE = {"state": "", "error": ""}              # "" | preparing | waiting | failed — видит и проверка безопасности
+STATE = {"state": "", "error": ""}
 
 
 class RenewError(RuntimeError):
-    """code — для текста на сайте: disk | download | hash | pip | probe | other."""
     def __init__(self, code: str, detail: str = ""):
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code, self.detail = code, detail
 
 
-# ── что стоит и что нужно ────────────────────────────────────────────────────────────────────────────────────
-
 def _arch() -> str:
-    """Процессор машины, а не процесса: Intel-версия Python на Apple Silicon видит себя на x86_64."""
     if platform.system() == "Darwin":
         try:
             out = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True, timeout=10)
@@ -117,7 +92,6 @@ def venv_python(venv: str, windowless: bool = False) -> str:
 
 
 def own(venv: str = VENV) -> str:
-    """Имя папки своего Python, на котором стоит окружение ("" — окружение на Python машины)."""
     try:
         with open(os.path.join(venv, "pyvenv.cfg"), encoding="utf-8") as f:
             home = next((line.split("=", 1)[1].strip() for line in f if line.split("=")[0].strip() == "home"), "")
@@ -133,12 +107,12 @@ def needed() -> str | None:
     from . import update
     target = triple()
     if update.managed() or target not in PY_SHA256 or os.path.realpath(sys.prefix) != os.path.realpath(VENV):
-        return None                     # checkout, неизвестная платформа или мост запущен не из своего окружения
+        return None
     if ssl.OPENSSL_VERSION_INFO[:2] < MIN_OPENSSL:
         return "openssl"
     mine = own()
     if mine and mine != folder(target):
-        return "version"                # в релизе — новая сборка Python (исправления безопасности) или другой процессор
+        return "version"
     if platform.system() == "Darwin" and _arch() == "aarch64" and platform.machine() == "x86_64":
         return "arch"
     return ""
@@ -155,7 +129,6 @@ def _requirements_hash() -> str:
 
 
 def ready() -> bool:
-    """Готовое окружение — на нужном Python и с теми же зависимостями, что у моста сейчас (код мог обновиться)."""
     try:
         with open(READY, encoding="utf-8") as f:
             data = json.load(f)
@@ -165,15 +138,11 @@ def ready() -> bool:
 
 
 def clean_env(env) -> None:
-    """Путь к сертификатам внутри окружения моста (__init__._ca_bundle) после замены не существует: пусть новый Python
-    выберет свой."""
     path = env.get("SSL_CERT_FILE") or ""
     if path and (env.get("YUNE_CA_BUNDLE") == path or os.path.realpath(path).startswith(os.path.realpath(VENV) + os.sep)):
         env.pop("SSL_CERT_FILE", None)
     env.pop("YUNE_CA_BUNDLE", None)
 
-
-# ── подготовка: рядом с работающим мостом ─────────────────────────────────────────────────────────────────────
 
 async def _step(code: str, *cmd: str) -> str:
     env = dict(os.environ)
@@ -215,7 +184,6 @@ async def _download(url: str, path: str, sha256: str) -> None:
 
 
 def _unpack(archive: str, name: str) -> None:
-    """Архив сверен по хешу из подписанного релиза; внутри одна папка python/."""
     tmp = os.path.join(APP, name + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
     with tarfile.open(archive) as tar:
@@ -227,7 +195,6 @@ def _unpack(archive: str, name: str) -> None:
 
 
 async def prepare() -> None:
-    """Собрать и проверить новое окружение в .venv-next. Ошибка — RenewError, работающее окружение не тронуто."""
     if ready():
         return
     target = triple()
@@ -252,8 +219,7 @@ async def prepare() -> None:
     try:
         await _step("pip", *install, *update.PYPI, *tail)
     except RenewError:
-        await _step("pip", *install, *tail)          # своё зеркало или прокси из настроек pip человека
-    # новый Python сам открывает соединение с сайтом: OpenSSL, сертификаты, модули моста — всё, что нужно после замены
+        await _step("pip", *install, *tail)
     await _step("probe", py, "-m", "claude_bridge.runtime", "--probe")
     with open(READY, "w", encoding="utf-8") as f:
         json.dump({"python": name, "requirements": wanted}, f)
@@ -262,7 +228,7 @@ async def prepare() -> None:
 async def _probe() -> None:
     import aiohttp
 
-    from . import remote, server, sessions  # noqa: F401 — модули и их зависимости импортируются
+    from . import remote, server, sessions  # noqa: F401
     if ssl.OPENSSL_VERSION_INFO[:2] < MIN_OPENSSL:
         sys.exit(f"OpenSSL is {ssl.OPENSSL_VERSION}")
     cfg = remote.load()
@@ -270,10 +236,8 @@ async def _probe() -> None:
         timeout = aiohttp.ClientTimeout(total=60)
         async with aiohttp.ClientSession(connector=remote.connector(cfg), timeout=timeout) as s:
             async with s.get(cfg["site"].rstrip("/") + "/healthz", allow_redirects=False):
-                pass                    # важен TLS: сертификат проверен, ответ пришёл; код ответа — любой
+                pass
 
-
-# ── замена ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _remember() -> None:
     os.makedirs(DATA, exist_ok=True)
@@ -293,8 +257,6 @@ def _place() -> None:
 
 
 def swap() -> bool:
-    """Перед перезапуском, когда мост уже всё закрыл. Mac и Linux — сразу; Windows — False: работающий python.exe не
-    переименовать, это сделает отдельный процесс (swap_later)."""
     if WINDOWS or not ready():
         return False
     try:
@@ -309,7 +271,6 @@ def swap() -> bool:
 
 
 def swap_later() -> bool:
-    """Windows: процесс на новом Python дождётся выхода моста, заменит окружение и запустит мост."""
     if not WINDOWS or not ready():
         return False
     _remember()
@@ -323,7 +284,7 @@ def swap_later() -> bool:
 
 def _swap_windows() -> None:
     placed = False
-    for _ in range(120):                # файлы окружения заняты, пока старый мост и его дети не вышли
+    for _ in range(120):
         try:
             _place()
             placed = True
@@ -337,7 +298,6 @@ def _swap_windows() -> None:
 
 
 def take_report() -> dict | None:
-    """Замена, о которой сайт ещё не знает: {"from", "from_info", "from_python"}. Отправили — drop_report()."""
     try:
         with open(REPORT, encoding="utf-8") as f:
             data = json.load(f)
@@ -354,7 +314,6 @@ def drop_report() -> None:
 
 
 def cleanup() -> None:
-    """Мост на новом окружении подключился — прежнее и старые сборки Python больше не нужны. Только то, что ставили сами."""
     keep = {own(), folder(triple())}
     shutil.rmtree(OLD, ignore_errors=True)
     for name in os.listdir(APP):
